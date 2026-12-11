@@ -22,7 +22,7 @@ jobs:
 
     services:
       postgres:
-        image: paradedb/paradedb:latest-pg16
+        image: paradedb/paradedb:0.28.0-pg16
         env:
           POSTGRES_USER: whimsync
           POSTGRES_PASSWORD: whimsync_dev_pass
