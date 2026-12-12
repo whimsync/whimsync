@@ -68,30 +68,145 @@ def _extract_page_links(page: pymupdf.Page) -> list[dict[str, Any]]:
     return links
 
 
+_CONTEXT_WORDS = 6
+_TOKEN_RE = re.compile(r"\w+")
+
+
+def _anchor_regex(text: str) -> re.Pattern[str] | None:
+    """Matches the anchor words, tolerating whitespace and inline emphasis between them."""
+    words = [re.escape(w) for w in text.split(" ") if w]
+    if not words:
+        return None
+    try:
+        return re.compile(r"[\s*_`]+".join(words))
+    except re.error:
+        return None
+
+
+def _context(text: str, start: int, end: int) -> tuple[list[str], list[str]]:
+    """Lowercased word tokens just before (nearest first) and just after a span."""
+    before = [t.lower() for t in _TOKEN_RE.findall(text[max(0, start - 200) : start])]
+    after = [t.lower() for t in _TOKEN_RE.findall(text[end : end + 200])]
+    return before[::-1][:_CONTEXT_WORDS], after[:_CONTEXT_WORDS]
+
+
+def _shared_prefix(a: list[str], b: list[str]) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _page_occurrences(page: pymupdf.Page, regex: re.Pattern[str]) -> list[dict[str, Any]]:
+    """
+    Every occurrence of the anchor in the page text (reading order), with the
+    rect of the words it spans and the words surrounding it.
+    """
+    words = sorted(page.get_text("words"), key=lambda w: (w[5], w[6], w[7]))
+    parts, spans, offset = [], [], 0
+    for w in words:
+        parts.append(w[4])
+        spans.append((offset, offset + len(w[4]), pymupdf.Rect(w[:4])))
+        offset += len(w[4]) + 1
+    page_text = " ".join(parts)
+
+    occurrences = []
+    for m in regex.finditer(page_text):
+        start, end = m.span()
+        rect = pymupdf.Rect()
+        for w_start, w_end, w_rect in spans:
+            if w_start < end and w_end > start:
+                rect |= w_rect
+        before, after = _context(page_text, start, end)
+        occurrences.append({"rect": rect, "before": before, "after": after})
+    return occurrences
+
+
+def _occurrence_for_link(link_rect: pymupdf.Rect, occurrences: list[dict[str, Any]]) -> int | None:
+    """Index of the page occurrence the link annotation actually covers."""
+    best, best_area = None, 0.0
+    for idx, occ in enumerate(occurrences):
+        area = (occ["rect"] & link_rect).get_area()
+        if area > best_area:
+            best, best_area = idx, area
+    return best
+
+
+def _min_cost_assignment(cost: list[list[float]]) -> list[int | None]:
+    """
+    Hungarian algorithm: assigns each row a distinct column minimising the total
+    cost. Rows beyond the number of columns are left unassigned (None).
+    """
+    n_rows = len(cost)
+    n_cols = len(cost[0]) if cost else 0
+    if not n_rows or not n_cols:
+        return [None] * n_rows
+    # Pad with dummy columns (cost 0 relative to a large real-column offset) so
+    # every row can be matched; a row matched to a dummy column gets nothing.
+    big = 1.0 + max(abs(c) for row in cost for c in row) * 2
+    n = n_rows
+    m = max(n_cols, n_rows)
+    a = [[0.0] * (m + 1)]
+    for row in cost:
+        a.append([0.0] + [c - big for c in row] + [0.0] * (m - n_cols))
+    u, v = [0.0] * (n + 1), [0.0] * (m + 1)
+    p, way = [0] * (m + 1), [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0], j0 = i, 0
+        minv, used = [float("inf")] * (m + 1), [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = p[j0], float("inf"), 0
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = a[i0][j] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j], way[j] = cur, j0
+                    if minv[j] < delta:
+                        delta, j1 = minv[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while j0:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+    result: list[int | None] = [None] * n_rows
+    for j in range(1, n_cols + 1):
+        if p[j]:
+            result[p[j] - 1] = j - 1
+    return result
+
+
 def inject_links_inline(page: pymupdf.Page, md_text: str) -> str:
     """
     Injects markdown links [anchor text](uri) into generated Markdown text.
-    Uses positional zipping to avoid over-linking duplicate anchor texts and
-    avoids nesting within existing markdown links.
+
+    When the anchor text occurs several times, each link is placed on the
+    occurrence its annotation covers on the page: Markdown occurrences are
+    matched to it by the words around it, then by its ordinal position among
+    the page's occurrences. Never nests within existing markdown links.
     """
     links = _extract_page_links(page)
     if not links or not md_text.strip():
         return md_text
 
-    grouped_uris = defaultdict(list)
+    grouped = defaultdict(list)
     for link in links:
-        grouped_uris[link["text"]].append(link["uri"])
+        grouped[link["text"]].append(link)
 
     candidates = []
-    for text, uris in grouped_uris.items():
-        words = [re.escape(w) for w in text.split(" ") if w]
-        if not words:
-            continue
-
-        pattern = r"[\s*_`]+".join(words)
-        try:
-            regex = re.compile(pattern)
-        except re.error:
+    for text, group in grouped.items():
+        regex = _anchor_regex(text)
+        if regex is None:
             continue
 
         matches = []
@@ -101,10 +216,39 @@ def inject_links_inline(page: pymupdf.Page, md_text: str) -> str:
             # Avoid wrapping if already inside a markdown link [ ... ]
             if before.count("[") > before.count("]"):
                 continue
-            matches.append((start, end))
+            matches.append((start, end, *_context(md_text, start, end)))
+        if not matches:
+            continue
 
-        for (start, end), uri in zip(matches, uris):
-            candidates.append((start, end, uri))
+        occurrences = _page_occurrences(page, regex)
+        scale = len(matches) / len(occurrences) if occurrences else 1.0
+        # Score every (link, match) pair and pick the assignment with the best
+        # total score, so a link whose own occurrence is missing from the Markdown
+        # cannot take the match that belongs to another link. Position breaks ties.
+        eps = 1.0 / ((len(matches) + 1) * (len(group) + 1))
+        cost = []
+        for ordinal, link in enumerate(group):
+            occ_idx = _occurrence_for_link(link["rect"], occurrences)
+            if occ_idx is None:
+                # Not locatable on the page: fall back to the link's rank in its group.
+                occ, expected = None, float(ordinal)
+            else:
+                occ, expected = occurrences[occ_idx], occ_idx * scale
+
+            row = []
+            for idx, (_, _, md_before, md_after) in enumerate(matches):
+                score = 0
+                if occ is not None:
+                    score = _shared_prefix(occ["before"], md_before) + _shared_prefix(
+                        occ["after"], md_after
+                    )
+                row.append(-score + eps * abs(idx - expected))
+            cost.append(row)
+
+        for ordinal, idx in enumerate(_min_cost_assignment(cost)):
+            if idx is not None:
+                start, end = matches[idx][:2]
+                candidates.append((start, end, group[ordinal]["uri"]))
 
     candidates.sort(key=lambda c: (c[0], -(c[1] - c[0])))
 
