@@ -1,4 +1,12 @@
+from typing import Any
+
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _renamed(default: Any, name: str, old_name: str) -> Any:
+    """A setting that is still read from its deprecated env name; the new name wins."""
+    return Field(default=default, validation_alias=AliasChoices(name, old_name))
 
 
 class Settings(BaseSettings):
@@ -30,9 +38,11 @@ class Settings(BaseSettings):
         scheme = "https" if self.MINIO_USE_SSL else "http"
         return f"{scheme}://{self.MINIO_ENDPOINT}:{self.MINIO_PORT}"
 
-    # Google Gemini VLM
+    # VLM. GEMINI_API_KEY is the provider credential (shared with apps/worker);
+    # VLM_* settings are provider-independent.
     GEMINI_API_KEY: str | None = None
-    GEMINI_MODEL: str = "gemini-3.5-flash"
+    # Vision model used by the Max tier for full-page transcription.
+    VLM_MAX_MODEL: str = _renamed("gemini-3.5-flash", "VLM_MAX_MODEL", "GEMINI_MODEL")
     # Cheaper vision model used by the Balanced tier for batched write_images
     # enrichment and full-page fallback when LlamaParse fails or is opted out.
     VLM_BALANCED_MODEL: str = "gemini-3.1-flash-lite"
@@ -43,15 +53,19 @@ class Settings(BaseSettings):
     VLM_DELAY_SECONDS: float = 0.5
     VLM_MAX_RETRIES: int = 3
 
-    # Batched figure descriptions: crops per Gemini request, bounded by an
+    # Batched figure descriptions: images per Gemini request, bounded by an
     # image-token budget. Gemini 3 bills images by media resolution, not size:
     # low 280, medium 560, high 1120, ultra_high 2240 tokens per image.
-    VLM_BATCH_MAX_CROPS: int = 8
+    VLM_BATCH_MAX_IMAGES: int = _renamed(8, "VLM_BATCH_MAX_IMAGES", "VLM_BATCH_MAX_CROPS")
     VLM_BATCH_TOKEN_BUDGET: int = 9000
-    # Media resolution per crop kind: photos read fine at medium; diagrams and
-    # charts carry small text, so they get high.
-    VLM_MEDIA_RESOLUTION_RASTER: str = "medium"
-    VLM_MEDIA_RESOLUTION_VECTOR: str = "high"
+    # Media resolution per image detail level: photos read fine at medium; images
+    # from pages with only vector graphics (diagrams, charts) carry small text.
+    VLM_MEDIA_RESOLUTION_STANDARD: str = _renamed(
+        "medium", "VLM_MEDIA_RESOLUTION_STANDARD", "VLM_MEDIA_RESOLUTION_RASTER"
+    )
+    VLM_MEDIA_RESOLUTION_HIGH: str = _renamed(
+        "high", "VLM_MEDIA_RESOLUTION_HIGH", "VLM_MEDIA_RESOLUTION_VECTOR"
+    )
 
     # LlamaParse (REST API v2). Unset key = lane disabled, routed pages fall back
     # to full-page VLM.
@@ -71,9 +85,9 @@ class Settings(BaseSettings):
 
     # Balanced tier router & cost guards (0 = unlimited): pages past the cap
     # that would go to a paid text engine are extracted digitally instead, and
-    # images past PARSE_MAX_CROPS are not described. Both are flagged in metadata.
+    # images past PARSE_MAX_IMAGES are not described. Both are flagged in metadata.
     PARSE_MAX_PAID_PAGES: int = 0
-    PARSE_MAX_CROPS: int = 0
+    PARSE_MAX_IMAGES: int = _renamed(0, "PARSE_MAX_IMAGES", "PARSE_MAX_CROPS")
 
     # Optional JSON overrides of the reason policy, merged over the defaults, e.g.
     # {"vector-table": {"text_engine": "llamaparse"}} or {"vector-table": "llamaparse"}.

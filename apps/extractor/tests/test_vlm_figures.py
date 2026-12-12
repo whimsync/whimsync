@@ -5,21 +5,16 @@ import pytest
 
 from src.config import settings
 from src.schemas.parsing import FigureDescription, FigureImage
-from src.services.vlm_service import (
-    FIGURE_BATCH_PROMPT,
-    FULL_PAGE_SCAN_PROMPT,
-    VLMService,
-    batch_crops,
-    estimate_image_tokens,
-    media_resolution_for,
-)
+from src.services.vlm_batching import batch_images, estimate_image_tokens, media_resolution_for
+from src.services.vlm_prompts import FIGURE_BATCH_PROMPT, FULL_PAGE_SCAN_PROMPT
+from src.services.vlm_service import VLMService
 
 
-def _crop(n: int, w: int = 600, h: int = 400, kind: str = "raster") -> FigureImage:
+def _image(n: int, w: int = 600, h: int = 400, detail: str = "standard") -> FigureImage:
     return FigureImage(
         id=f"p1_c{n}",
         page_number=0,
-        kind=kind,
+        detail_level=detail,
         image=b"\xff\xd8\xff" + bytes([n]),
         mime_type="image/jpeg",
         width_px=w,
@@ -29,12 +24,12 @@ def _crop(n: int, w: int = 600, h: int = 400, kind: str = "raster") -> FigureIma
     )
 
 
-def _desc(crop_id: str) -> dict:
+def _desc(image_id: str) -> dict:
     return {
-        "id": crop_id,
+        "id": image_id,
         "decorative": False,
         "kind": "chart",
-        "description": f"Description of {crop_id}.",
+        "description": f"Description of {image_id}.",
         "text_in_image": "",
         "data": "",
     }
@@ -75,41 +70,41 @@ def _service(models: FakeModels, monkeypatch) -> VLMService:
 
 @pytest.fixture(autouse=True)
 def _resolutions(monkeypatch):
-    monkeypatch.setattr(settings, "VLM_MEDIA_RESOLUTION_RASTER", "medium")
-    monkeypatch.setattr(settings, "VLM_MEDIA_RESOLUTION_VECTOR", "high")
+    monkeypatch.setattr(settings, "VLM_MEDIA_RESOLUTION_STANDARD", "medium")
+    monkeypatch.setattr(settings, "VLM_MEDIA_RESOLUTION_HIGH", "high")
 
 
-def test_media_resolution_and_tokens_follow_crop_kind(monkeypatch):
-    photo, chart = _crop(1), _crop(2, kind="vector")
+def test_media_resolution_and_tokens_follow_detail_level(monkeypatch):
+    photo, chart = _image(1), _image(2, detail="high")
 
     assert (media_resolution_for(photo), estimate_image_tokens(photo)) == ("medium", 560)
     assert (media_resolution_for(chart), estimate_image_tokens(chart)) == ("high", 1120)
     # Size doesn't matter on Gemini 3, only the level.
-    assert estimate_image_tokens(_crop(3, 4000, 4000)) == 560
+    assert estimate_image_tokens(_image(3, 4000, 4000)) == 560
 
-    monkeypatch.setattr(settings, "VLM_MEDIA_RESOLUTION_RASTER", "huge")
+    monkeypatch.setattr(settings, "VLM_MEDIA_RESOLUTION_STANDARD", "huge")
     with pytest.raises(ValueError, match="media resolution"):
         media_resolution_for(photo)
 
 
-def test_batch_crops_respects_count_and_token_budget():
-    crops = [_crop(n) for n in range(1, 11)]  # 560 tokens each
+def test_batch_images_respects_count_and_token_budget():
+    images = [_image(n) for n in range(1, 11)]  # 560 tokens each
 
-    by_count = batch_crops(crops, max_crops=4, token_budget=100_000)
-    by_tokens = batch_crops(crops, max_crops=8, token_budget=560 * 3)
+    by_count = batch_images(images, max_images=4, token_budget=100_000)
+    by_tokens = batch_images(images, max_images=8, token_budget=560 * 3)
 
     assert [len(b) for b in by_count] == [4, 4, 2]
     assert [len(b) for b in by_tokens] == [3, 3, 3, 1]
     # An image over the budget on its own still gets a batch.
-    chart = _crop(11, kind="vector")
-    assert batch_crops([chart, crops[1]], 8, 560) == [[chart], [crops[1]]]
+    chart = _image(11, detail="high")
+    assert batch_images([chart, images[1]], 8, 560) == [[chart], [images[1]]]
 
 
 async def test_each_image_part_carries_its_media_resolution(monkeypatch):
     models = FakeModels()
     svc = _service(models, monkeypatch)
 
-    await svc.describe_figures([_crop(1), _crop(2, kind="vector")])
+    await svc.describe_figures([_image(1), _image(2, detail="high")])
 
     levels = [p.media_resolution.level.value for p in models.parts]
     assert levels == ["MEDIA_RESOLUTION_MEDIUM", "MEDIA_RESOLUTION_HIGH"]
@@ -118,9 +113,9 @@ async def test_each_image_part_carries_its_media_resolution(monkeypatch):
 async def test_describe_figures_batches_and_keys_by_id(monkeypatch):
     models = FakeModels()
     svc = _service(models, monkeypatch)
-    crops = [_crop(n) for n in range(1, 4)]
+    images = [_image(n) for n in range(1, 4)]
 
-    result = await svc.describe_figures(crops)
+    result = await svc.describe_figures(images)
 
     assert set(result) == {"p1_c1", "p1_c2", "p1_c3"}
     assert result["p1_c2"].description == "Description of p1_c2."
@@ -131,7 +126,7 @@ async def test_missing_ids_are_retried_one_by_one(monkeypatch):
     models = FakeModels(drop={"p1_c2"})
     svc = _service(models, monkeypatch)
 
-    result = await svc.describe_figures([_crop(n) for n in range(1, 4)])
+    result = await svc.describe_figures([_image(n) for n in range(1, 4)])
 
     assert set(result) == {"p1_c1", "p1_c2", "p1_c3"}
     assert models.requests[1:] == [["p1_c2"]]
@@ -141,7 +136,7 @@ async def test_invalid_json_falls_back_to_single_requests(monkeypatch):
     models = FakeModels(invalid_first=True)
     svc = _service(models, monkeypatch)
 
-    result = await svc.describe_figures([_crop(1), _crop(2)])
+    result = await svc.describe_figures([_image(1), _image(2)])
 
     assert set(result) == {"p1_c1", "p1_c2"}
     assert sorted(models.requests[1:]) == [["p1_c1"], ["p1_c2"]]
@@ -151,7 +146,7 @@ async def test_describe_figures_without_key_returns_nothing():
     svc = VLMService(api_key="k", delay_seconds=0)
     svc.api_key = None  # constructor falls back to the env key for a falsy value
 
-    assert await svc.describe_figures([_crop(1)]) == {}
+    assert await svc.describe_figures([_image(1)]) == {}
 
 
 async def test_describe_figures_forwards_explicit_model(monkeypatch):
@@ -165,7 +160,7 @@ async def test_describe_figures_forwards_explicit_model(monkeypatch):
     models = TrackingModels()
     svc = _service(models, monkeypatch)
 
-    await svc.describe_figures([_crop(1)], model="gemini-3.1-flash-lite")
+    await svc.describe_figures([_image(1)], model="gemini-3.1-flash-lite")
 
     assert seen_models == ["gemini-3.1-flash-lite"]
 
@@ -185,7 +180,7 @@ async def test_structured_mermaid_and_table_fields_round_trip(monkeypatch):
 
     svc = _service(StructuredModels(), monkeypatch)
 
-    result = await svc.describe_figures([_crop(1), _crop(2)])
+    result = await svc.describe_figures([_image(1), _image(2)])
 
     assert result["p1_c1"].mermaid == mermaid
     assert result["p1_c1"].data == ""

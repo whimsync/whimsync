@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pymupdf
 
-from ...schemas.parsing import PageComplexity, ParsedDocument, ParseOptions
+from ...config import settings
+from ...schemas.parsing import PageComplexity, ParsedDocument, ParseOptions, ParseTier
 
 
 def format_page_signals(c: PageComplexity) -> str:
@@ -30,6 +31,15 @@ def log_routing_summary(
         logger.info(
             f"[{tier_label}]   Page {c.page_number + 1}: route={route} | {format_page_signals(c)}"
         )
+
+
+def resolve_vlm_model(tier: ParseTier, override: str | None = None) -> str:
+    """The caller's override, else the tier's model (the Max one if Balanced is blank)."""
+    if override:
+        return override
+    if tier is ParseTier.BALANCED and settings.VLM_BALANCED_MODEL:
+        return settings.VLM_BALANCED_MODEL
+    return settings.VLM_MAX_MODEL
 
 
 class BaseParsingStrategy(ABC):

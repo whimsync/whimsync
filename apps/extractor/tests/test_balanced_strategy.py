@@ -116,23 +116,23 @@ def calls(monkeypatch):
             pages={i: t for i, t in ok.items() if i not in c.lp_fail}, failed=failed, jobs=1
         )
 
-    async def process_image(self, image_path, prompt_type="full_page_scan", model=None):
+    async def process_image(self, image_path, model=None):
         c.full_page.append(image_path.name)
         c.models_seen.append(model)
         return c.vlm_text
 
-    async def describe_figures(self, crops, model=None):
-        c.figures.extend(cr.id for cr in crops)
+    async def describe_figures(self, images, model=None):
+        c.figures.extend(img.id for img in images)
         c.models_seen.append(model)
         return {
-            cr.id: FigureDescription(
-                id=cr.id,
-                decorative=cr.id in c.decorative,
+            img.id: FigureDescription(
+                id=img.id,
+                decorative=img.id in c.decorative,
                 kind="diagram",
-                description=f"A diagram for {cr.id}.",
+                description=f"A diagram for {img.id}.",
                 text_in_image="Ingest -> Parse",
             )
-            for cr in crops
+            for img in images
         }
 
     monkeypatch.setattr(LlamaParseService, "is_available", lambda self: True)
@@ -142,7 +142,7 @@ def calls(monkeypatch):
     monkeypatch.setattr(VLMService, "describe_figures", describe_figures)
     monkeypatch.setattr(settings, "PARSE_ROUTE_POLICY", None)
     monkeypatch.setattr(settings, "PARSE_MAX_PAID_PAGES", 0)
-    monkeypatch.setattr(settings, "PARSE_MAX_CROPS", 0)
+    monkeypatch.setattr(settings, "PARSE_MAX_IMAGES", 0)
     monkeypatch.setattr(settings, "VLM_BALANCED_MODEL", "gemini-3.1-flash-lite")
     return c
 
@@ -176,7 +176,7 @@ async def test_routes_pages_between_pymupdf_and_llamaparse_and_enriches_images(
     assert "Text in image: Ingest -> Parse" in md
     assert md.index("Whimsync is an agentic") < md.index("r0c0") < md.index("LP page 4")
 
-    assert meta["crops_sent"] == 1 and meta["crops_described"] == 1
+    assert meta["images_sent"] == 1 and meta["images_described"] == 1
     assert meta["est_llamaparse_cost_usd"] == pytest.approx(2 * settings.LLAMAPARSE_COST_PER_PAGE)
     assert meta["est_image_tokens"] > 0
 
@@ -220,7 +220,7 @@ async def test_decorative_figures_are_dropped_inline(pdf, tmp_path, calls):
 
     assert "**[Figure" not in result.markdown
     assert ".png" not in result.markdown
-    assert result.metadata["crops_decorative"] == 1
+    assert result.metadata["images_decorative"] == 1
 
 
 class FakeStorage:
@@ -264,7 +264,7 @@ async def test_llamaparse_and_figure_results_are_cached_per_ingestion(
     assert len(figure_keys) == 1 and figure_keys[0].endswith(".json")
     assert calls.lp_pages == [[3, 4], []]
     assert calls.figures == ["p3_img1"]
-    assert retry.metadata["crops_cached"] == 1
+    assert retry.metadata["images_cached"] == 1
     assert retry.markdown == first.markdown
     assert retry.metadata["llamaparse_cached_pages"] == 2
     assert retry.metadata["est_llamaparse_cost_usd"] == 0
@@ -342,3 +342,15 @@ async def test_parsing_engine_dispatches_and_falls_back_to_balanced():
         assert fallback_res.tier_used == ParseTier.BALANCED
         assert balanced_mock.parse.await_count == 2
         assert max_mock.parse.await_count == 1
+
+
+async def test_vlm_model_option_overrides_the_balanced_model(pdf, tmp_path, calls):
+    # The Max tier's default is a valid override too; it must not be mistaken for "unset".
+    for model in ("some-other-model", settings.VLM_MAX_MODEL):
+        calls.models_seen.clear()
+        options = ParseOptions(allow_llamaparse=False, vlm_model=model)
+
+        result = await _parse(pdf, tmp_path, options)
+
+        assert result.metadata["vlm_model"] == model
+        assert set(calls.models_seen) == {model}  # full pages and figures

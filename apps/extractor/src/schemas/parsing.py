@@ -25,7 +25,7 @@ class PageComplexity(BaseModel):
 
 
 class ParseOptions(BaseModel):
-    """Per-document parse settings decided by the caller (tenant policy)."""
+    """Per-document parse settings decided by the caller (tenant policy, eval overrides)."""
 
     # False when the org/workspace opted out of sending documents to LlamaParse.
     allow_llamaparse: bool = True
@@ -33,6 +33,8 @@ class ParseOptions(BaseModel):
     # paid per-page results are cached under it so a job retry doesn't pay twice.
     # None disables caching (e.g. local eval runs).
     cache_prefix: str | None = None
+    # Overrides the tier's configured VLM model (e.g. eval runs with --model).
+    vlm_model: str | None = None
 
 
 class FigureDescription(BaseModel):
@@ -70,7 +72,7 @@ class FigureImage:
 
     id: str
     page_number: int  # 0-indexed
-    kind: Literal["raster", "vector"]
+    detail_level: Literal["standard", "high"]  # picks the VLM media resolution
     image: bytes
     mime_type: str
     width_px: int

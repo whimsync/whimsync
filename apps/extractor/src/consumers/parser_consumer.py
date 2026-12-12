@@ -120,12 +120,12 @@ async def process_parsing_job(job: Job, token: str | None = None) -> None:
             except Exception as meta_err:
                 logger.warning(f"Failed to store parse metadata for {ingestion_id}: {meta_err}")
             if parsed_doc.metadata.get("cost_guard_degraded_pages") or parsed_doc.metadata.get(
-                "cost_guard_skipped_crops"
+                "cost_guard_skipped_images"
             ):
                 logger.warning(
                     f"Ingestion {ingestion_id} hit a parse cost guard: "
                     f"{len(parsed_doc.metadata.get('cost_guard_degraded_pages', []))} pages degraded, "
-                    f"{len(parsed_doc.metadata.get('cost_guard_skipped_crops', []))} figures skipped"
+                    f"{len(parsed_doc.metadata.get('cost_guard_skipped_images', []))} figures skipped"
                 )
 
             # 8. Handoff to CHUNKING_QUEUE (BullMQ)

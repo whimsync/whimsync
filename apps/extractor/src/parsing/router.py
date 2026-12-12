@@ -41,7 +41,6 @@ DEFAULT_REASON_POLICY: dict[str, TextEngine] = {
     "no-text": TextEngine.LLAMAPARSE,
     "sparse-vector": TextEngine.LLAMAPARSE,
     "sparse-raster": TextEngine.PYMUPDF,
-    "sparse-text": TextEngine.LLAMAPARSE,
     "vector-graphic": TextEngine.LLAMAPARSE,
     "dense-vector-table": TextEngine.LLAMAPARSE,
     "vector-table": TextEngine.PYMUPDF,

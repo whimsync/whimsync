@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 from types import SimpleNamespace
@@ -6,7 +7,9 @@ import pymupdf
 import pytest
 
 from src import eval_cli
+from src.config import settings
 from src.parsing.evaluation_trace import TraceRecorder
+from src.services.llamaparse_service import LlamaParseService
 from src.services.vlm_service import vlm_service
 
 VLM_MARKDOWN = "# Scanned Heading\n\nText read by the fake VLM."
@@ -36,9 +39,11 @@ def _scanned_pdf(path):
 class _FakeModels:
     def __init__(self):
         self.calls = 0
+        self.models: list[str] = []
 
     def generate_content(self, model, contents):
         self.calls += 1
+        self.models.append(model)
         return SimpleNamespace(
             text=VLM_MARKDOWN,
             usage_metadata=SimpleNamespace(prompt_token_count=1200, candidates_token_count=40),
@@ -105,6 +110,38 @@ def test_scanned_page_records_vlm_route_and_call(tmp_path, fake_vlm):
     assert call["finish_reason"] == "STOP"
     assert result["vlm_page_count"] == 1
     assert result["input_tokens"] == 1200
+
+
+@pytest.mark.parametrize("tier", ["balanced", "max"])
+def test_model_override_applies_to_one_run_only(tmp_path, fake_vlm, monkeypatch, tier):
+    monkeypatch.setattr(LlamaParseService, "is_available", lambda self: False)
+    default = {"balanced": settings.VLM_BALANCED_MODEL, "max": settings.VLM_MAX_MODEL}[tier]
+    pdf = tmp_path / "scan.pdf"
+    _scanned_pdf(pdf)
+    args = ["--input", str(pdf), "--tier", tier, "--output", str(tmp_path / "out")]
+
+    assert eval_cli.main([*args, "--model", "override"]) == 0
+    result, trace = _read(tmp_path / "out")
+    assert result["model"] == "override"
+    assert [c["model"] for c in trace["vlm_calls"]] == ["override"]
+
+    vlm_service._semaphore = asyncio.Semaphore(1)  # each run has its own event loop
+    assert eval_cli.main(args) == 0
+    assert fake_vlm.models == ["override", default]
+    assert _read(tmp_path / "out")[0]["model"] == default
+
+
+def test_result_keeps_old_image_metric_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(vlm_service, "api_key", None)
+    pdf = tmp_path / "digital.pdf"
+    _digital_pdf(pdf)
+    out = tmp_path / "out"
+
+    assert eval_cli.main(["--input", str(pdf), "--tier", "balanced", "--output", str(out)]) == 0
+
+    meta = _read(out)[0]["strategy_metadata"]
+    for new, old in eval_cli._LEGACY_METADATA_KEYS.items():
+        assert meta[old] == meta[new]
 
 
 def test_unknown_tier_is_rejected(tmp_path):

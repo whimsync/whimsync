@@ -9,7 +9,7 @@ from ...services.vlm_service import vlm_service
 from ...utils.logger import get_logger
 from ..complexity import analyze_page_complexity
 from ..link_injector import inject_links_inline
-from .base import BaseParsingStrategy, format_page_signals, log_routing_summary
+from .base import BaseParsingStrategy, format_page_signals, log_routing_summary, resolve_vlm_model
 
 logger = get_logger("max_strategy")
 
@@ -28,6 +28,8 @@ class MaxParsingStrategy(BaseParsingStrategy):
         work_dir: Path,
         options: ParseOptions | None = None,
     ) -> ParsedDocument:
+        options = options or ParseOptions()
+        vlm_model = resolve_vlm_model(ParseTier.MAX, options.vlm_model)
         total_pages = len(doc)
         logger.info(
             f"[MaxTier] Executing vision-first extraction for {pdf_path.name} ({total_pages} pages)"
@@ -64,7 +66,6 @@ class MaxParsingStrategy(BaseParsingStrategy):
                 and "vector-table" not in c.reasons
                 and "vector-graphic" not in c.reasons
                 and "no-text" not in c.reasons
-                and "sparse-text" not in c.reasons
                 and "sparse-vector" not in c.reasons
                 and "sparse-raster" not in c.reasons
                 and c.text_length > 50
@@ -121,7 +122,7 @@ class MaxParsingStrategy(BaseParsingStrategy):
             scan_img = scans_dir / f"page_{page_idx + 1}.png"
             await asyncio.to_thread(pix.save, str(scan_img))
 
-            md_text = await vlm_service.process_image(scan_img, prompt_type="full_page_scan")
+            md_text = await vlm_service.process_image(scan_img, model=vlm_model)
             return page_idx, md_text
 
         vlm_tasks = [_process_vlm_page(idx) for idx in pages_to_vlm]

@@ -1,7 +1,7 @@
 """
 Filtering, deduplication, compression, and inline replacement for images
 written by ``pymupdf4llm.to_markdown(..., write_images=True)`` on PyMuPDF-routed
-pages. Replaces both ``crops.py`` and ``image_replacer.py``.
+pages.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ class _CandidateOccurrence:
     placeholder: str
     path: Path
     caption: str | None
-    kind: Literal["raster", "vector"]
+    detail_level: Literal["standard", "high"]
     inspected: _InspectedFile
 
 
@@ -174,7 +174,7 @@ def prepare_markdown_images(
     images_dir: Path,
     total_pages: int,
     *,
-    vector_only_pages: set[int] | None = None,
+    high_detail_pages: set[int] | None = None,
     max_images: int = 0,
     config: ImageFilterConfig | None = None,
 ) -> PreparedImages:
@@ -184,7 +184,7 @@ def prepare_markdown_images(
     images as JPEG ready for batched VLM description.
     """
     cfg = config or ImageFilterConfig.from_settings()
-    vector_only_pages = vector_only_pages or set()
+    high_detail_pages = high_detail_pages or set()
     prepared = PreparedImages()
     file_cache: dict[Path, _InspectedFile] = {}
     hash_pages: dict[str, set[int]] = {}
@@ -194,7 +194,9 @@ def prepare_markdown_images(
         md = digital_text[page_idx]
         if not md:
             continue
-        kind: Literal["raster", "vector"] = "vector" if page_idx in vector_only_pages else "raster"
+        detail_level: Literal["standard", "high"] = (
+            "high" if page_idx in high_detail_pages else "standard"
+        )
         for m in _MD_IMAGE_RE.finditer(md):
             path = _resolve_image_path(m.group(1), images_dir)
             if path is None:
@@ -212,7 +214,7 @@ def prepare_markdown_images(
                     placeholder=m.group(0),
                     path=path,
                     caption=_nearby_caption(md, m.start(), m.end()),
-                    kind=kind,
+                    detail_level=detail_level,
                     inspected=inspected,
                 )
             )
@@ -266,7 +268,7 @@ def prepare_markdown_images(
             FigureImage(
                 id=uid,
                 page_number=cand.page_number,
-                kind=cand.kind,
+                detail_level=cand.detail_level,
                 image=jpeg_bytes,
                 mime_type="image/jpeg",
                 width_px=w_px,

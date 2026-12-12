@@ -355,11 +355,6 @@ def _find_tables(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, int, int]]:
     return out
 
 
-def _find_table_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
-    """Bounding rects of find_tables() hits with at least 2 rows and 2 columns."""
-    return [rect for rect, _, _ in _find_tables(page)]
-
-
 def _in_table(region: pymupdf.Rect, tables: list[pymupdf.Rect]) -> bool:
     area = region.get_area()
     return area > 0 and any((region & t).get_area() >= _TABLE_OVERLAP * area for t in tables)
@@ -404,41 +399,16 @@ def _analyze_tables(
     return grids + [rect for rect, _, _ in found], dense
 
 
-def table_regions(
-    page: pymupdf.Page,
+def figure_regions(
     drawings: list[dict],
     regions: list[pymupdf.Rect],
-) -> list[pymupdf.Rect]:
-    """Rects of tables on the page."""
-    rects, _ = _analyze_tables(page, drawings, regions, page.rect.get_area())
-    return rects
-
-
-def figure_regions(
-    page: pymupdf.Page,
-    drawings: list[dict] | None = None,
-    regions: list[pymupdf.Rect] | None = None,
-    tables: list[pymupdf.Rect] | None = None,
-    text_lines: list[pymupdf.Rect] | None = None,
+    tables: list[pymupdf.Rect],
+    text_lines: list[pymupdf.Rect],
 ) -> list[pymupdf.Rect]:
     """
     Vector clusters that are charts or diagrams: not part of a ruled table and
-    not decoration around text. A page can hold both a table and figures; each
-    figure here gets cropped even when a table sits on the same page.
+    not decoration around text. A page can hold both a table and figures.
     """
-    if drawings is None:
-        drawings = content_drawings(page)
-    if regions is None:
-        regions = cluster_vector_regions(page, drawings)
-    if tables is None:
-        tables = table_regions(page, drawings, regions)
-    if text_lines is None:
-        text_lines = [
-            pymupdf.Rect(line["bbox"])
-            for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT).get("blocks", [])
-            if b.get("type") == 0
-            for line in b.get("lines", [])
-        ]
     # Curves and diagonal strokes never make up a table: such a cluster stays a
     # figure even where find_tables() reports a table over it.
     outside = [
@@ -521,7 +491,7 @@ def analyze_page_complexity(page: pymupdf.Page, page_number: int = 0) -> PageCom
     else:
         tables, has_dense_table = _analyze_tables(page, page_drawings, vg_regions, page_area)
     has_vector_table = bool(tables)
-    figures = figure_regions(page, page_drawings, vg_regions, tables, text_lines)
+    figures = figure_regions(page_drawings, vg_regions, tables, text_lines)
     graphic_coverage = min(sum(r.get_area() for r in figures) / page_area, 1.0)
     # Drawn figures (curves or diagonal strokes, not boxes) summed across the page:
     # catches fragmented multi-part diagrams (e.g. reaction schemes) even when

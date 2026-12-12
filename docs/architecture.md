@@ -154,7 +154,7 @@ uploads/{orgId}/{workspaceId}/{ingestionId}/
     - Text: `clean`, `vector-table`, `embedded-images`, and `sparse-raster` pages run **PyMuPDF4LLM** (`write_images=True`); `scanned`, `no-text`, `garbled`, `vector-graphic`, `sparse-vector`, and `dense-vector-table` pages use **LlamaParse** (`cost_effective` tier, only routed pages billed via `target_pages`).
     - Images: `pymupdf4llm` writes embedded/rasterized figures on `PyMuPDF` pages; `image_enricher.py` filters tiny icons/dividers/repeating furniture, deduplicates by pixel hash, compresses to JPEG, and describes unique images in batches via Gemini (`VLM_BALANCED_MODEL`) to replace placeholders inline.
     - Fallbacks: LlamaParse unavailable, opted out, or failing for a page -> full-page Gemini VLM (`VLM_BALANCED_MODEL`) -> PyMuPDF4LLM.
-    - Cost guards: `PARSE_MAX_PAID_PAGES`, `PARSE_MAX_CROPS`.
+    - Cost guards: `PARSE_MAX_PAID_PAGES`, `PARSE_MAX_IMAGES`.
   - `Max`: Vision-dominant layout parsing routing non-trivial pages to Gemini VLM.
 - **External processing:** Balanced sends routed pages of tenant documents to **LlamaParse** (LlamaIndex cloud) when `LLAMA_CLOUD_API_KEY` is set; orgs or workspaces listed in `LLAMAPARSE_DISABLED_SCOPES` (`<org_id>` or `<org_id>/<workspace_id>`) are never sent.
 - **Link Injection:** Extracts PDF annotation URIs and injects them as Markdown links.

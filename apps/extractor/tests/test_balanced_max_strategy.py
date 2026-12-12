@@ -68,7 +68,7 @@ class _FakeVLM:
     def is_available(self) -> bool:
         return True
 
-    async def process_image(self, path: Path, prompt_type: str = "") -> str:
+    async def process_image(self, path: Path, model: str | None = None) -> str:
         self.calls.append(path)
         page_no = int(path.stem.split("_")[1])
         return f"VLM-EXTRACTED-PAGE-{page_no}"
@@ -81,7 +81,7 @@ async def test_balanced_routes_tiled_no_text_page_to_vlm(pdf_path, work_dir, mon
     monkeypatch.setattr(
         VLMService,
         "process_image",
-        lambda self, path, prompt_type="": fake.process_image(path, prompt_type),
+        lambda self, path, model=None: fake.process_image(path, model),
     )
 
     doc = pymupdf.open(str(pdf_path))
@@ -103,7 +103,7 @@ async def test_max_routes_tiled_no_text_page_to_vlm(pdf_path, work_dir, monkeypa
     monkeypatch.setattr(
         VLMService,
         "process_image",
-        lambda self, path, prompt_type="": fake.process_image(path, prompt_type),
+        lambda self, path, model=None: fake.process_image(path, model),
     )
 
     doc = pymupdf.open(str(pdf_path))
@@ -118,7 +118,7 @@ async def test_max_routes_tiled_no_text_page_to_vlm(pdf_path, work_dir, monkeypa
 @pytest.mark.asyncio
 async def test_balanced_falls_back_to_digital_when_vlm_fails(pdf_path, work_dir, monkeypatch):
     class _FailingVLM(_FakeVLM):
-        async def process_image(self, path: Path, prompt_type: str = "") -> str:
+        async def process_image(self, path: Path, model: str | None = None) -> str:
             return ""  # simulate VLM failure
 
     fake = _FailingVLM()
@@ -126,7 +126,7 @@ async def test_balanced_falls_back_to_digital_when_vlm_fails(pdf_path, work_dir,
     monkeypatch.setattr(
         VLMService,
         "process_image",
-        lambda self, path, prompt_type="": fake.process_image(path, prompt_type),
+        lambda self, path, model=None: fake.process_image(path, model),
     )
 
     doc = pymupdf.open(str(pdf_path))
@@ -161,7 +161,7 @@ async def test_balanced_reroutes_digital_page_with_missing_text(tmp_path, work_d
     monkeypatch.setattr(
         VLMService,
         "process_image",
-        lambda self, path, prompt_type="": fake.process_image(path, prompt_type),
+        lambda self, path, model=None: fake.process_image(path, model),
     )
 
     doc = pymupdf.open()
@@ -230,7 +230,7 @@ async def test_max_routes_vector_chart_page_to_vlm(tmp_path, work_dir, monkeypat
     monkeypatch.setattr(
         VLMService,
         "process_image",
-        lambda self, path, prompt_type="": fake.process_image(path, prompt_type),
+        lambda self, path, model=None: fake.process_image(path, model),
     )
 
     pdf_path = _make_chart_pdf(tmp_path)

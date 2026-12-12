@@ -45,6 +45,8 @@ uv run ruff format .                                      # Format Python code
    - **`Max`:** Vision-dominant layout parsing routing non-trivial pages to Gemini VLM.
 3. **VLM Concurrency & Rate Limiting (`services/vlm_service.py`):**
    - Governed by `asyncio.Semaphore(settings.VLM_CONCURRENCY)`.
-   - Automatic exponential backoff on `429` / `RESOURCE_EXHAUSTED` errors.
+   - Automatic exponential backoff on `429` / `RESOURCE_EXHAUSTED` errors (`vlm_retry.py`).
+   - Prompts live in `vlm_prompts.py`, batching and token budgets in `vlm_batching.py`. Only `gemini_transport.py` may use the google-genai SDK.
+   - Pass the model per call (`ParseOptions.vlm_model` overrides a tier's model); never mutate `vlm_service.model`.
 4. **Link Injection (`parsing/link_injector.py`):**
    - Extracts link annotations from PDF pages and injects them as Markdown links. Must always be executed as the final step before persisting Markdown.

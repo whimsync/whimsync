@@ -58,7 +58,7 @@ async def test_trace_records_llamaparse_routes_and_figure_batches(tmp_path, monk
     ]
 
     (figure_call,) = [c for c in recorder.vlm_calls if c["kind"] == "figures"]
-    assert figure_call["crop_ids"] == ["p3_img1"]
+    assert figure_call["image_ids"] == ["p3_img1"]
     assert figure_call["pages"] == [3]
     assert figure_call["model"] == "gemini-3.1-flash-lite"
     assert figure_call["ok"] and figure_call["figures"] == 1

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import re
 from pathlib import Path
 
@@ -34,18 +33,15 @@ from ...schemas.parsing import (
 )
 from ...services.llamaparse_service import LlamaParseResult, llamaparse_service
 from ...services.storage_service import storage_service
-from ...services.vlm_service import (
-    FIGURE_PROMPT_VERSION,
-    estimate_image_tokens,
-    media_resolution_for,
-    vlm_service,
-)
+from ...services.vlm_batching import estimate_image_tokens, media_resolution_for
+from ...services.vlm_prompts import FIGURE_PROMPT_VERSION
+from ...services.vlm_service import vlm_service
 from ...utils.logger import get_logger
 from ..complexity import analyze_page_complexity
 from ..image_enricher import apply_figure_descriptions, prepare_markdown_images
 from ..link_injector import inject_links_inline
 from ..router import PagePlan, TextEngine, load_reason_policy, plan_page
-from .base import BaseParsingStrategy, format_page_signals, log_routing_summary
+from .base import BaseParsingStrategy, format_page_signals, log_routing_summary, resolve_vlm_model
 
 logger = get_logger("balanced_strategy")
 
@@ -55,20 +51,6 @@ _MIN_SCANNED_TEXT_CHARS = 30
 _MARGINS = (0, 50, 0, 50)
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _TABLE_SEP_CELL_RE = re.compile(r"^\s*:?-+:?\s*$")
-
-
-def _balanced_vlm_model() -> str:
-    """Use VLM_BALANCED_MODEL unless vlm_service.model was explicitly overridden (e.g. --model)."""
-    if vlm_service.model != settings.GEMINI_MODEL:
-        return vlm_service.model
-    return settings.VLM_BALANCED_MODEL or vlm_service.model
-
-
-def _accepts_kwarg(fn: object, name: str) -> bool:
-    try:
-        return name in inspect.signature(fn).parameters  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return False
 
 
 def _compact_table_row(line: str) -> str:
@@ -188,7 +170,7 @@ class BalancedParsingStrategy(BaseParsingStrategy):
         options = options or ParseOptions()
         total_pages = len(doc)
         policy = load_reason_policy(settings.PARSE_ROUTE_POLICY)
-        vlm_model = _balanced_vlm_model()
+        vlm_model = resolve_vlm_model(ParseTier.BALANCED, options.vlm_model)
         logger.info(f"[BalancedTier] Planning {total_pages} pages for {pdf_path.name}")
 
         # 1. Classify and plan every page.
@@ -266,7 +248,8 @@ class BalancedParsingStrategy(BaseParsingStrategy):
             )
 
         # Filter, hash-dedupe, and JPEG-compress images written on remaining digital pages.
-        vector_only_pages = {
+        # Pages with only vector graphics hold charts and diagrams with small text.
+        high_detail_pages = {
             c.page_number for c in complexities if c.vg_coverage > 0 and c.raster_coverage == 0
         }
         prepared = await asyncio.to_thread(
@@ -274,13 +257,13 @@ class BalancedParsingStrategy(BaseParsingStrategy):
             digital_text,
             images_dir,
             total_pages,
-            vector_only_pages=vector_only_pages,
-            max_images=settings.PARSE_MAX_CROPS,
+            high_detail_pages=high_detail_pages,
+            max_images=settings.PARSE_MAX_IMAGES,
         )
         if prepared.skipped_ids:
             logger.warning(
                 f"[BalancedTier] Cost guard: {len(prepared.skipped_ids)} images of {pdf_path.name} "
-                f"not described (cap {settings.PARSE_MAX_CROPS})"
+                f"not described (cap {settings.PARSE_MAX_IMAGES})"
             )
         if prepared.filtered:
             logger.info(f"[BalancedTier] Filtered written images: {dict(prepared.filtered)}")
@@ -370,7 +353,7 @@ class BalancedParsingStrategy(BaseParsingStrategy):
 
         # 8. Usage & cost telemetry.
         sent_images = prepared.unique_images
-        crop_bytes = sum(len(img.image) for img in sent_images)
+        image_bytes = sum(len(img.image) for img in sent_images)
         image_tokens = sum(estimate_image_tokens(img) for img in sent_images)
         by_source = {
             s: sorted(i for i, src in sources.items() if src == s)
@@ -391,23 +374,23 @@ class BalancedParsingStrategy(BaseParsingStrategy):
                 (len(lp_result.pages) - len(lp_result.cached)) * settings.LLAMAPARSE_COST_PER_PAGE,
                 4,
             ),
-            "crops_total": prepared.total_occurrences,
-            "crops_sent": len(sent_images),
-            "crops_described": len(figures),
-            "crops_cached": figures_cached,
-            "crops_duplicate": prepared.duplicate_count,
-            "crops_decorative": decorative,
-            "crops_filtered": dict(prepared.filtered),
-            "crop_bytes": crop_bytes,
+            "images_total": prepared.total_occurrences,
+            "images_sent": len(sent_images),
+            "images_described": len(figures),
+            "images_cached": figures_cached,
+            "images_duplicate": prepared.duplicate_count,
+            "images_decorative": decorative,
+            "images_filtered": dict(prepared.filtered),
+            "image_bytes": image_bytes,
             "est_image_tokens": image_tokens,
             "cost_guard_degraded_pages": degraded_pages,
-            "cost_guard_skipped_crops": prepared.skipped_ids,
+            "cost_guard_skipped_images": prepared.skipped_ids,
         }
         logger.info(
             f"[BalancedTier] Completed {pdf_path.name}: {len(full_markdown)} chars; pages "
             f"pymupdf={len(by_source['pymupdf'])} llamaparse={len(by_source['llamaparse'])} "
             f"gemini={len(by_source['gemini'])}; images {len(figures)}/{len(sent_images)} "
-            f"described ({crop_bytes // 1024} KiB, ~{image_tokens} image tokens); "
+            f"described ({image_bytes // 1024} KiB, ~{image_tokens} image tokens); "
             f"~${metadata['est_llamaparse_cost_usd']} LlamaParse"
         )
 
@@ -473,11 +456,7 @@ class BalancedParsingStrategy(BaseParsingStrategy):
             return {}, 0
 
         async def _call(batch: list[FigureImage]) -> dict[str, FigureDescription]:
-            if not batch:
-                return {}
-            if _accepts_kwarg(vlm_service.describe_figures, "model"):
-                return await vlm_service.describe_figures(batch, model=model)
-            return await vlm_service.describe_figures(batch)
+            return await vlm_service.describe_figures(batch, model=model) if batch else {}
 
         if not cache_prefix:
             return await _call(images), 0
@@ -522,19 +501,12 @@ class BalancedParsingStrategy(BaseParsingStrategy):
         self, doc: pymupdf.Document, pages: list[int], scans_dir: Path, model: str
     ) -> dict[int, str]:
         """Fallback: render each page and transcribe it with the VLM."""
-        pass_model = _accepts_kwarg(vlm_service.process_image, "model")
 
         async def _one(i: int) -> tuple[int, str]:
             pix = await asyncio.to_thread(doc[i].get_pixmap, matrix=pymupdf.Matrix(2.5, 2.5))
             scan = scans_dir / f"page_{i + 1}.png"
             await asyncio.to_thread(pix.save, str(scan))
-            if pass_model:
-                md = await vlm_service.process_image(
-                    scan, prompt_type="full_page_scan", model=model
-                )
-            else:
-                md = await vlm_service.process_image(scan, prompt_type="full_page_scan")
-            return i, md
+            return i, await vlm_service.process_image(scan, model=model)
 
         results = await asyncio.gather(*(_one(i) for i in pages)) if pages else []
         return {i: t.strip() for i, t in results if t.strip()}
