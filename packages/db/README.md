@@ -61,4 +61,4 @@ Configured via `DATABASE_URL` in root `.env`:
 ```env
 DATABASE_URL=postgres://whimsync:whimsync_dev_pass@localhost:5432/whimsync
 ```
-The Docker Postgres container (`paradedb/paradedb:latest-pg16`) ships `pgvector` and ParadeDB `pg_search`; migrations enable the `vector` and `pg_search` extensions.
+The Docker Postgres container (`paradedb/paradedb:0.28.0-pg16`) ships `pgvector` and ParadeDB `pg_search`; migrations enable the `vector` and `pg_search` extensions.
