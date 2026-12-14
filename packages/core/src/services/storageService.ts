@@ -63,10 +63,12 @@ export class StorageService {
   async getObjectAsString(storageKey: string): Promise<string> {
     try {
       const dataStream = await this.client.getObject(this.bucket, storageKey);
+      // Decode at the stream boundary so a UTF-8 character can span chunks.
+      dataStream.setEncoding("utf8");
 
       return new Promise((resolve, reject) => {
         let data = "";
-        dataStream.on("data", (chunk: Buffer | string) => {
+        dataStream.on("data", (chunk: string) => {
           data += chunk;
         });
         dataStream.on("end", () => {
