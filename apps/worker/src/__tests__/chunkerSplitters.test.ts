@@ -289,9 +289,13 @@ Paragraph two is here.`;
     const withOffsets = calculateChunkOffsets(sourceText, chunks);
 
     expect(withOffsets[0].chunkStartOffset).toBe(0);
-    expect(withOffsets[0].chunkEndOffset).toBeGreaterThan(0);
+    const firstEndOffset = withOffsets[0].chunkEndOffset;
+    if (typeof firstEndOffset !== "number") {
+      throw new Error("Expected a first chunk end offset");
+    }
+    expect(firstEndOffset).toBeGreaterThan(0);
     expect(withOffsets[1].chunkStartOffset).toBeGreaterThanOrEqual(
-      withOffsets[0].chunkEndOffset!,
+      firstEndOffset,
     );
   });
 

@@ -214,9 +214,13 @@ Paragraph two is here.`;
     const withOffsets = chunkerService.calculateOffsets(sourceText, chunks);
 
     expect(withOffsets[0].chunkStartOffset).toBe(0);
-    expect(withOffsets[0].chunkEndOffset).toBeGreaterThan(0);
+    const firstEndOffset = withOffsets[0].chunkEndOffset;
+    if (typeof firstEndOffset !== "number") {
+      throw new Error("Expected a first chunk end offset");
+    }
+    expect(firstEndOffset).toBeGreaterThan(0);
     expect(withOffsets[1].chunkStartOffset).toBeGreaterThanOrEqual(
-      withOffsets[0].chunkEndOffset!,
+      firstEndOffset,
     );
   });
 
@@ -269,13 +273,13 @@ Quick Sort has an average time complexity of O(n log n).
     );
 
     // Verify monotonic character offsets
-    for (let i = 0; i < chunks.length; i++) {
-      if (chunks[i].chunkStartOffset !== null) {
-        expect(chunks[i].chunkStartOffset).toBeGreaterThanOrEqual(0);
-        expect(chunks[i].chunkEndOffset).toBeGreaterThan(
-          chunks[i].chunkStartOffset!,
-        );
+    for (const { chunkStartOffset, chunkEndOffset } of chunks) {
+      if (chunkStartOffset === null) continue;
+      if (typeof chunkStartOffset !== "number") {
+        throw new Error("Expected a chunk start offset");
       }
+      expect(chunkStartOffset).toBeGreaterThanOrEqual(0);
+      expect(chunkEndOffset).toBeGreaterThan(chunkStartOffset);
     }
   });
 });

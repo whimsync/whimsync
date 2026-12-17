@@ -25,6 +25,6 @@ export async function matchesMagicBytes(
   file: File,
   expectedMimes: string[],
 ): Promise<boolean> {
-  const detected = await fileTypeFromStream(file.stream() as any);
+  const detected = await fileTypeFromStream(file.stream());
   return !!detected && expectedMimes.includes(detected.mime);
 }
