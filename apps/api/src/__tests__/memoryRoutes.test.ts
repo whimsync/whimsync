@@ -257,12 +257,12 @@ describe("Memory Ingestion Routes (`POST /v1/memories`)", () => {
 
     expect(second.data.sourceId).toBe(first.data.sourceId);
 
-    const appended = await db
-      .select({ chunkIndex: schema.chunks.chunkIndex })
-      .from(schema.chunks)
-      .where(eq(schema.chunks.sourceId, first.data.sourceId))
-      .orderBy(asc(schema.chunks.chunkIndex));
-    expect(appended.map((c) => c.chunkIndex)).toEqual([0, 1]);
+    // Appends skip the fast path: the chunker decides where the text goes
+    expect(second.data.chunkId).toBeUndefined();
+    expect(lastJob()).toMatchObject({
+      ingestionId: second.data.ingestionId,
+      rawTextInline: "Second turn of the chat.",
+    });
 
     const runs = await db
       .select()

@@ -579,9 +579,20 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
     const repo: ChunkerRepoLike = {
       getIngestionSettings: async () => {
         calls.push("getIngestionSettings");
-        return { status, taskType: "memory", dreaming: "dynamic" };
+        return {
+          status,
+          operation: "create",
+          taskType: "memory",
+          dreaming: "dynamic",
+        };
       },
       loadIngestionChunks: async () => [],
+      getAppendContext: async () => ({
+        contentHash: null,
+        tail: null,
+        contributions: [],
+      }),
+      completeDuplicate: async () => true,
       markStatusChunking: async () => {
         calls.push("markStatusChunking");
       },
@@ -606,6 +617,7 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
       },
       persistIndexedChunks: async () => {
         calls.push("persistIndexedChunks");
+        return true;
       },
       markFailed: async () => {
         calls.push("markFailed");

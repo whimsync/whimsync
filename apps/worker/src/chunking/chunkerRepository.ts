@@ -1,6 +1,31 @@
 import type { IngestionJobScope } from "@whimsync/core";
-import { asc, db, eq, lockNextChunkIndex, schema } from "@whimsync/db";
-import type { ChunkItem, InsertedChunkRecord } from "./types";
+import {
+  and,
+  asc,
+  db,
+  desc,
+  eq,
+  inArray,
+  lockNextChunkIndex,
+  schema,
+  sql,
+} from "@whimsync/db";
+import type {
+  AppendContext,
+  ChunkItem,
+  InsertedChunkRecord,
+  TailChunk,
+  TailUpdate,
+} from "./types";
+
+const tailColumns = {
+  id: schema.chunks.id,
+  rawText: schema.chunks.rawText,
+  headingPath: schema.chunks.headingPath,
+  status: schema.chunks.status,
+  chunkEndOffset: schema.chunks.chunkEndOffset,
+  offsetsApproximate: schema.chunks.offsetsApproximate,
+};
 
 /**
  * Data Access Repository for Chunking Pipeline.
@@ -76,6 +101,7 @@ export class ChunkerRepository {
     const [row] = await db
       .select({
         status: schema.ingestions.status,
+        operation: schema.ingestions.operation,
         taskType: schema.ingestions.taskType,
         dreaming: schema.ingestions.dreaming,
       })
@@ -97,6 +123,112 @@ export class ChunkerRepository {
       )
       .where(eq(schema.ingestionChunks.ingestionId, ingestionId))
       .orderBy(asc(schema.chunks.chunkIndex));
+  }
+
+  /**
+   * What an append is planned against: the source's content hash, the text of
+   * every ingestion that contributed chunks (inline text or a storage key),
+   * and its last chunk.
+   */
+  async getAppendContext(sourceId: string): Promise<AppendContext> {
+    const [source] = await db
+      .select({ contentHash: schema.sources.contentHash })
+      .from(schema.sources)
+      .where(eq(schema.sources.id, sourceId));
+    const [tail] = await db
+      .select(tailColumns)
+      .from(schema.chunks)
+      .where(eq(schema.chunks.sourceId, sourceId))
+      .orderBy(desc(schema.chunks.chunkIndex))
+      .limit(1);
+    const contributions = await db
+      .select({
+        rawText: schema.ingestions.rawText,
+        markdownStorageKey: schema.ingestions.markdownStorageKey,
+        rawStorageKey: schema.ingestions.rawStorageKey,
+      })
+      .from(schema.ingestions)
+      .where(
+        and(
+          eq(schema.ingestions.sourceId, sourceId),
+          sql`EXISTS (SELECT 1 FROM ${schema.ingestionChunks} WHERE ${schema.ingestionChunks.ingestionId} = ${schema.ingestions.id})`,
+          eq(schema.ingestions.status, "completed"),
+        ),
+      )
+      .orderBy(asc(schema.ingestions.completedAt));
+    return {
+      contentHash: source?.contentHash ?? null,
+      tail: tail ?? null,
+      contributions: contributions.map((c) => ({
+        rawText: c.rawText,
+        storageKey: c.markdownStorageKey ?? c.rawStorageKey,
+      })),
+    };
+  }
+
+  /**
+   * Completes an append whose content the source already holds: no chunks are
+   * written. For a `memory` append, the source's `only_rag` slices are upgraded
+   * to `pending`. Returns false when the source changed since it was read.
+   */
+  async completeDuplicate(params: {
+    scope: IngestionJobScope;
+    contentHash: string;
+    taskType: "memory" | "only_rag";
+  }): Promise<boolean> {
+    const { scope, contentHash, taskType } = params;
+    const now = new Date();
+    return db.transaction(async (tx) => {
+      await lockNextChunkIndex(tx, scope.sourceId);
+      const [source] = await tx
+        .select({ contentHash: schema.sources.contentHash })
+        .from(schema.sources)
+        .where(eq(schema.sources.id, scope.sourceId));
+      if (source?.contentHash !== contentHash) return false;
+
+      if (taskType === "memory") {
+        const upgraded = await tx
+          .update(schema.ingestionChunks)
+          .set({
+            taskType: "memory",
+            dreamStatus: "pending",
+            dreamPendingAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.ingestionChunks.sourceId, scope.sourceId),
+              eq(schema.ingestionChunks.taskType, "only_rag"),
+              eq(schema.ingestionChunks.dreamStatus, "skipped"),
+            ),
+          )
+          .returning({ ingestionId: schema.ingestionChunks.ingestionId });
+        if (upgraded.length) {
+          await tx
+            .update(schema.ingestions)
+            .set({ dreamingStatus: "pending", updatedAt: now })
+            .where(
+              inArray(schema.ingestions.id, [
+                ...new Set(upgraded.map((u) => u.ingestionId)),
+              ]),
+            );
+        }
+      }
+      await tx
+        .update(schema.ingestions)
+        .set({
+          status: "completed",
+          dreamingStatus: "skipped",
+          totalChunks: 0,
+          processedChunks: 0,
+          failedChunks: 0,
+          errorMessage: null,
+          updatedAt: now,
+          completedAt: now,
+        })
+        .where(eq(schema.ingestions.id, scope.ingestionId));
+      return true;
+    });
   }
 
   /**
@@ -138,37 +270,86 @@ export class ChunkerRepository {
    *    path already inserted both, which only get embeddings),
    * 2. marks chunks indexed (`status = completed`) and their slices
    *    `pending` (memory) or `skipped` (only_rag),
+   * With `tail`, the source's last chunk also grows and gains a slice.
    * 3. completes the ingestion (`status = completed`, all chunks processed)
    *    with `dreaming_status` `pending` or `skipped`, and stamps the source's
    *    `last_ingested_at`.
    *
    * Takes the source row lock first, then does nothing if the ingestion is
-   * already `completed` (another job for it committed first).
+   * already `completed` (another job for it committed first) and returns
+   * `true`. Returns `false` if the source changed since `expected`.
    */
   async persistIndexedChunks(params: {
     scope: IngestionJobScope;
     records: { id: string; embedding: number[] }[];
     insert?: InsertedChunkRecord[];
     taskType: "memory" | "only_rag";
-  }): Promise<void> {
-    const { scope, records, insert, taskType } = params;
+    contentHash?: string | null;
+    tail?: TailUpdate;
+    // The source state the append was planned against
+    expected?: { contentHash: string | null; tail: TailChunk | null };
+  }): Promise<boolean> {
+    const { scope, records, insert, taskType, tail, expected } = params;
     const dream: "skipped" | "pending" =
       taskType === "only_rag" ? "skipped" : "pending";
     const now = new Date();
     const embeddings = new Map(records.map((r) => [r.id, r.embedding]));
 
-    await db.transaction(async (tx) => {
+    return db.transaction(async (tx) => {
       // The source lock comes first on every path, matching `replace`
       // (sources -> chunks -> ingestions), so the two cannot deadlock.
       const base = await lockNextChunkIndex(tx, scope.sourceId);
       // An overlapping job for the same ingestion may have committed while
       // this one was embedding; appending again would duplicate its chunks.
+      // Nothing is left to persist, so report success.
       const [current] = await tx
         .select({ status: schema.ingestions.status })
         .from(schema.ingestions)
         .where(eq(schema.ingestions.id, scope.ingestionId))
         .limit(1);
-      if (current?.status === "completed") return;
+      if (current?.status === "completed") return true;
+      if (expected) {
+        const [source] = await tx
+          .select({ contentHash: schema.sources.contentHash })
+          .from(schema.sources)
+          .where(eq(schema.sources.id, scope.sourceId));
+        const [last] = await tx
+          .select(tailColumns)
+          .from(schema.chunks)
+          .where(eq(schema.chunks.sourceId, scope.sourceId))
+          .orderBy(desc(schema.chunks.chunkIndex))
+          .limit(1);
+        if (
+          source?.contentHash !== expected.contentHash ||
+          last?.id !== expected.tail?.id ||
+          last?.rawText !== expected.tail?.rawText ||
+          last?.status !== expected.tail?.status
+        ) {
+          return false;
+        }
+      }
+      const slices = (insert ?? []).map((r) => ({
+        chunkId: r.id,
+        start: 0,
+        end: r.rawText.length,
+      }));
+      if (tail) {
+        await tx
+          .update(schema.chunks)
+          .set({
+            rawText: tail.rawText,
+            chunkEndOffset: tail.chunkEndOffset,
+            offsetsApproximate: tail.offsetsApproximate,
+            embedding: tail.embedding,
+            updatedAt: now,
+          })
+          .where(eq(schema.chunks.id, tail.id));
+        slices.unshift({
+          chunkId: tail.id,
+          start: tail.sliceStart,
+          end: tail.rawText.length,
+        });
+      }
       if (insert?.length) {
         await tx.insert(schema.chunks).values(
           insert.map(({ ingestionId: _, ...r }) => ({
@@ -178,13 +359,15 @@ export class ChunkerRepository {
             status: "completed" as const,
           })),
         );
+      }
+      if (insert && slices.length) {
         await tx.insert(schema.ingestionChunks).values(
-          insert.map((r) => ({
+          slices.map((slice) => ({
             sourceId: scope.sourceId,
             ingestionId: scope.ingestionId,
-            chunkId: r.id,
-            chunkStartOffset: 0,
-            chunkEndOffset: r.rawText.length,
+            chunkId: slice.chunkId,
+            chunkStartOffset: slice.start,
+            chunkEndOffset: slice.end,
             taskType,
             dreamStatus: dream,
             dreamPendingAt: dream === "pending" ? now : null,
@@ -214,8 +397,8 @@ export class ChunkerRepository {
         .update(schema.ingestions)
         .set({
           status: "completed",
-          totalChunks: records.length,
-          processedChunks: records.length,
+          totalChunks: insert ? slices.length : records.length,
+          processedChunks: insert ? slices.length : records.length,
           failedChunks: 0,
           dreamingStatus: dream,
           errorMessage: null,
@@ -225,8 +408,14 @@ export class ChunkerRepository {
         .where(eq(schema.ingestions.id, scope.ingestionId));
       await tx
         .update(schema.sources)
-        .set({ lastIngestedAt: now })
+        .set({
+          lastIngestedAt: now,
+          ...(params.contentHash !== undefined
+            ? { contentHash: params.contentHash }
+            : {}),
+        })
         .where(eq(schema.sources.id, scope.sourceId));
+      return true;
     });
   }
 }

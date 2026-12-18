@@ -85,16 +85,19 @@ export class MemoryIngestService {
    * Ingest plain text into a source. Enforces the fast-path threshold:
    * - <= FAST_PATH_CHAR_LIMIT chars: one chunk inserted here; the chunker
    *   only embeds it and schedules dreaming (`preChunked`)
-   * - longer text: sent to the chunker
+   * - longer text, and every append: sent to the chunker
    */
   async ingestText(input: IngestTextInput): Promise<IngestTextResult> {
-    const isFastPath = input.text.length <= FAST_PATH_CHAR_LIMIT;
-
     const { scope, chunkId, released } = await db.transaction(async (tx) => {
       const { source, operation, released } = await this.resolveSource(
         tx,
         input,
       );
+
+      // Appends always go to the chunker, which may merge them into the
+      // source's last chunk or drop them as duplicates
+      const isFastPath =
+        operation !== "append" && input.text.length <= FAST_PATH_CHAR_LIMIT;
 
       const [ingestion] = await tx
         .insert(schema.ingestions)
@@ -549,6 +552,7 @@ export class MemoryIngestService {
         .set({
           title: newTitle ?? source.title,
           summary: null,
+          contentHash: null,
           metadata: target.metadata ?? {},
           taskType: target.taskType ?? "memory",
           updatedAt: new Date(),
