@@ -187,6 +187,7 @@ export class ChunkerRepository {
             chunkEndOffset: r.rawText.length,
             taskType,
             dreamStatus: dream,
+            dreamPendingAt: dream === "pending" ? now : null,
           })),
         );
       } else if (!insert) {
@@ -202,7 +203,11 @@ export class ChunkerRepository {
         }
         await tx
           .update(schema.ingestionChunks)
-          .set({ dreamStatus: dream, updatedAt: now })
+          .set({
+            dreamStatus: dream,
+            dreamPendingAt: dream === "pending" ? now : null,
+            updatedAt: now,
+          })
           .where(eq(schema.ingestionChunks.ingestionId, scope.ingestionId));
       }
       await tx

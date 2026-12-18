@@ -47,7 +47,7 @@ function buildPayload(
   overrides: Partial<CognitiveExtractionPayload>,
 ): CognitiveExtractionPayload {
   return {
-    chunkIds: [job.chunkId],
+    spanIds: [job.spanId],
     sourceId: job.sourceId,
     orgId: job.orgId,
     workspaceId: job.workspaceId,

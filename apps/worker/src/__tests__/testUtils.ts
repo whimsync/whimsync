@@ -73,6 +73,7 @@ export interface SeededChunk {
   sourceId: string;
   ingestionId: string;
   chunkId: string;
+  spanId: string;
   rawText: string;
 }
 
@@ -114,15 +115,18 @@ export async function seedChunk(
         status: "completed",
       })
       .returning({ id: schema.chunks.id });
-    await tx.insert(schema.ingestionChunks).values({
-      sourceId: scope.sourceId,
-      ingestionId: ingestion.id,
-      chunkId: chunk.id,
-      chunkStartOffset: 0,
-      chunkEndOffset: text.length,
-      taskType: "memory",
-      dreamStatus,
-    });
+    const [span] = await tx
+      .insert(schema.ingestionChunks)
+      .values({
+        sourceId: scope.sourceId,
+        ingestionId: ingestion.id,
+        chunkId: chunk.id,
+        chunkStartOffset: 0,
+        chunkEndOffset: text.length,
+        taskType: "memory",
+        dreamStatus,
+      })
+      .returning({ id: schema.ingestionChunks.id });
 
     return {
       orgId: scope.orgId,
@@ -130,6 +134,7 @@ export async function seedChunk(
       sourceId: scope.sourceId,
       ingestionId: ingestion.id,
       chunkId: chunk.id,
+      spanId: span.id,
       rawText: text,
     };
   });

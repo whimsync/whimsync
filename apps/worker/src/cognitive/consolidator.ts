@@ -34,6 +34,7 @@ export interface ResolvedEvidence {
   claimTempId: string;
   excerpt: string;
   /** Chunk containing the excerpt, or null when it is not verbatim in any unit chunk. */
+  // Offsets index that chunk row's text (`DreamChunk.offset` applied)
   chunkId: string | null;
   startOffset: number | null;
   endOffset: number | null;
@@ -88,42 +89,19 @@ export function resolveEvidence(
 
   for (const claim of claims) {
     for (const ev of claim.evidence) {
-      const targeted = byIndex.get(ev.chunkIndex);
-      if (targeted) {
-        const start = ev.excerpt ? targeted.text.indexOf(ev.excerpt) : -1;
-        out.push({
-          claimTempId: claim.tempId,
-          excerpt: ev.excerpt,
-          chunkId: targeted.id,
-          startOffset: start !== -1 ? start : null,
-          endOffset: start !== -1 ? start + ev.excerpt.length : null,
-        });
-        continue;
-      }
-
-      let matched: ResolvedEvidence | null = null;
-      for (const chunk of chunks) {
-        const start = ev.excerpt ? chunk.text.indexOf(ev.excerpt) : -1;
-        if (start !== -1) {
-          matched = {
-            claimTempId: claim.tempId,
-            excerpt: ev.excerpt,
-            chunkId: chunk.id,
-            startOffset: start,
-            endOffset: start + ev.excerpt.length,
-          };
-          break;
-        }
-      }
-      out.push(
-        matched ?? {
-          claimTempId: claim.tempId,
-          excerpt: ev.excerpt,
-          chunkId: null,
-          startOffset: null,
-          endOffset: null,
-        },
-      );
+      const find = (c: DreamChunk) =>
+        ev.excerpt ? c.text.indexOf(ev.excerpt) : -1;
+      const chunk =
+        byIndex.get(ev.chunkIndex) ?? chunks.find((c) => find(c) !== -1);
+      const found = chunk ? find(chunk) : -1;
+      const start = found === -1 ? null : found + (chunk?.offset ?? 0);
+      out.push({
+        claimTempId: claim.tempId,
+        excerpt: ev.excerpt,
+        chunkId: chunk ? (chunk.chunkId ?? chunk.id) : null,
+        startOffset: start,
+        endOffset: start === null ? null : start + ev.excerpt.length,
+      });
     }
   }
   return out;

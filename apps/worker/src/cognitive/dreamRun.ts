@@ -12,9 +12,9 @@ import {
   persistPendingClaims,
 } from "../services/claimPersistence";
 import {
-  claimPendingChunks,
+  claimPendingSpans,
   recordFilterDecisions,
-  releaseQueuedChunks,
+  releaseQueuedSpans,
   settleDreaming,
 } from "../services/dreamProgress";
 import { generateTextEmbedding } from "../services/embeddingService";
@@ -30,11 +30,11 @@ import { meanPoolNormalized } from "./retrieval";
 
 /**
  * One consolidation run for a source (Stage 4, DB side):
- * claim pending chunks -> runDreamPipeline (filter, context, Postgres
+ * claim pending slices -> runDreamPipeline (filter, context, Postgres
  * retrieval, single-call extraction) -> per unit: pending_review buffer +
  * atomic mutation commit -> settle each ingestion's dreaming_status.
  *
- * Chunks of a unit that failed are released (pending on retry, failed on the
+ * Slices of a unit that failed are released (pending on retry, failed on the
  * final attempt) and the run throws so BullMQ retries only those.
  */
 
@@ -55,9 +55,11 @@ export function postgresRetriever(
   retrieval: DreamingConfig["retrieval"],
 ): DreamDeps["retrieve"] {
   return async (unit, queryText) => {
-    const queryEmbedding =
-      meanPoolNormalized(unit.chunks.map((c) => c.embedding)) ??
-      (await generateTextEmbedding(queryText));
+    // A partial slice has no embedding of its own: embed the unit's text
+    const pooled = unit.chunks.every((c) => c.embedding)
+      ? meanPoolNormalized(unit.chunks.map((c) => c.embedding))
+      : null;
+    const queryEmbedding = pooled ?? (await generateTextEmbedding(queryText));
     return fetchCandidateClaims({
       workspaceId: data.workspaceId,
       sourceId: data.sourceId,
@@ -82,12 +84,13 @@ async function commitUnit(
     sourceMetadata,
     claims: result.claims,
   });
-  const fallbackChunk = outcome.unit.chunks[0]?.id as string;
+  const first = outcome.unit.chunks[0];
+  const fallbackChunk = (first?.chunkId ?? first?.id) as string;
   const payload: CognitiveExtractionPayload = {
     orgId: data.orgId,
     workspaceId: data.workspaceId,
     sourceId: data.sourceId,
-    chunkIds: outcome.unit.chunks.map((c) => c.id),
+    spanIds: outcome.unit.chunks.map((c) => c.id),
     sourceMetadata,
     candidateClaims: outcome.candidates,
     extractedClaims,
@@ -145,7 +148,7 @@ export async function runConsolidation(
     };
   }
 
-  const claimed = await claimPendingChunks(data.workspaceId, data.sourceId);
+  const claimed = await claimPendingSpans(data.workspaceId, data.sourceId);
   const ingestionIds = [...new Set(claimed.map((c) => c.ingestionId))];
   const summary: DreamRunSummary = {
     claimed: claimed.length,
@@ -160,13 +163,16 @@ export async function runConsolidation(
   // Source order across ingestions -> one global index for the pipeline
   const chunks: DreamChunk[] = claimed.map((c, index) => ({
     id: c.id,
+    chunkId: c.chunkId,
+    offset: c.startOffset,
+    precedingText: c.precedingText,
     index,
-    text: c.rawText,
+    text: c.text,
     embedding: c.embedding,
   }));
   const pipelineStart = performance.now();
   const unitOutcomes: UnitOutcome[] = [];
-  const failedChunkIds: string[] = [];
+  const failedSpanIds: string[] = [];
   let firstError: string | undefined;
 
   try {
@@ -197,7 +203,7 @@ export async function runConsolidation(
       } catch (err) {
         summary.failedUnits++;
         firstError ??= err instanceof Error ? err.message : String(err);
-        failedChunkIds.push(...unit.chunks.map((c) => c.id));
+        failedSpanIds.push(...unit.chunks.map((c) => c.id));
       }
     }
 
@@ -209,12 +215,12 @@ export async function runConsolidation(
   } catch (err) {
     // Filter failed with fail-open off or decision recording failed: release everything
     firstError ??= err instanceof Error ? err.message : String(err);
-    failedChunkIds.push(...chunks.map((c) => c.id));
+    failedSpanIds.push(...chunks.map((c) => c.id));
   }
 
-  if (failedChunkIds.length) {
-    await releaseQueuedChunks(
-      failedChunkIds,
+  if (failedSpanIds.length) {
+    await releaseQueuedSpans(
+      failedSpanIds,
       options.finalAttempt ? "failed" : "pending",
     );
   }

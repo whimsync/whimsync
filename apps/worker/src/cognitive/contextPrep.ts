@@ -7,7 +7,7 @@ import type { DreamChunk, FilterDecision } from "./noiseGate";
  * Kept chunks are grouped in index order up to `maxGroupChunks` without
  * splitting on filtered chunks. When the chunk immediately before a unit was
  * filtered and `attachPrevChunk` is on, it is attached as read-only context
- * (never a claim source).
+ * (never a claim source), followed by the `precedingText` of the unit's chunks.
  */
 
 export interface ExtractionUnit {
@@ -29,8 +29,21 @@ export function buildExtractionUnits(
   let current: DreamChunk[] = [];
   let prevContext: DreamChunk | null = null;
 
+  // Text dreamed earlier in the same chunks, ahead of any filtered chunk
+  const withPreceding = (): DreamChunk | null => {
+    const preceding = context.attachPrevChunk
+      ? current.flatMap((c) => c.precedingText ?? [])
+      : [];
+    if (!preceding.length) return prevContext;
+    const first = current[0] as DreamChunk;
+    const texts = [...(prevContext ? [prevContext.text] : []), ...preceding];
+    return { id: `${first.id}:context`, index: -1, text: texts.join("\n\n") };
+  };
+
   const flush = () => {
-    if (current.length) units.push({ chunks: current, prevContext });
+    if (current.length) {
+      units.push({ chunks: current, prevContext: withPreceding() });
+    }
     current = [];
     prevContext = null;
   };

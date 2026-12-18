@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { getPendingDreamStats } from "../services/dreamProgress";
 
 let embedSingleCalls = 0;
 mock.module("../services/embeddingService", () => ({
@@ -516,5 +517,126 @@ describe("bounded scheduling delay", () => {
         schedule,
       ),
     ).toBe(0);
+  });
+});
+
+describe("Consolidation of mixed spans in one chunk", () => {
+  const EARLIER = "Priya leads the billing team.";
+  const RAG_ONLY = "Reference: ledger tables are append-only.";
+  const LATER = "She chose Postgres for the ledger.";
+  const TEXT = [EARLIER, RAG_ONLY, LATER].join("\n");
+  let mixed: WorkerTestScope;
+
+  beforeAll(async () => {
+    mixed = await seedWorkerScope();
+  });
+
+  afterAll(async () => {
+    await cleanupWorkerScopes([mixed]);
+  });
+
+  async function seedMixedChunk(pendingSince: Date) {
+    const [chunk] = await db
+      .insert(schema.chunks)
+      .values({
+        orgId: mixed.orgId,
+        workspaceId: mixed.workspaceId,
+        sourceId: mixed.sourceId,
+        chunkIndex: 0,
+        chunkEndOffset: TEXT.length,
+        rawText: TEXT,
+        status: "completed",
+        createdAt: new Date(Date.now() - 16 * 60_000),
+      })
+      .returning({ id: schema.chunks.id });
+    for (const [text, taskType, dreamStatus] of [
+      [EARLIER, "memory", "consolidated"],
+      [RAG_ONLY, "only_rag", "skipped"],
+      [LATER, "memory", "pending"],
+    ] as const) {
+      const [ingestion] = await db
+        .insert(schema.ingestions)
+        .values({
+          orgId: mixed.orgId,
+          workspaceId: mixed.workspaceId,
+          sourceId: mixed.sourceId,
+          sourceType: "inline_text",
+          rawText: text,
+          status: "completed",
+          taskType,
+        })
+        .returning({ id: schema.ingestions.id });
+      await db.insert(schema.ingestionChunks).values({
+        sourceId: mixed.sourceId,
+        ingestionId: ingestion.id,
+        chunkId: chunk.id,
+        chunkStartOffset: TEXT.indexOf(text),
+        chunkEndOffset: TEXT.indexOf(text) + text.length,
+        taskType,
+        dreamStatus,
+        dreamPendingAt: dreamStatus === "pending" ? pendingSince : null,
+      });
+    }
+    return chunk.id;
+  }
+
+  test("dreams only the pending memory slice, with earlier memory text as context", async () => {
+    const pendingSince = new Date();
+    const chunkId = await seedMixedChunk(pendingSince);
+
+    // The max-wait clock runs from when the slice became pending
+    const stats = await getPendingDreamStats(mixed.workspaceId, mixed.sourceId);
+    expect(stats.oldestPendingAt?.getTime()).toBe(pendingSince.getTime());
+
+    let episode = "";
+    let context: string | null | undefined;
+    await runConsolidation(
+      { ...mixed, mode: "instant" },
+      {
+        finalAttempt: false,
+        config: CONFIG,
+        deps: {
+          jev: async ({ questions }) => ({
+            answers: Object.fromEntries(
+              Object.keys(questions).map((key) => [key, 1]),
+            ),
+            model: "jev",
+            inputTokens: 0,
+            outputTokens: 0,
+          }),
+          extract: async (text, _candidates, options) => {
+            episode = text;
+            context = options.prevContext;
+            return {
+              claims: [
+                {
+                  tempId: "claim_1",
+                  content: "Priya chose Postgres for the ledger.",
+                  kind: "decision",
+                  confidence: 1,
+                  categories: [],
+                  occurredAt: null,
+                  forgetAfter: null,
+                  evidence: [{ chunkIndex: 0, excerpt: "chose Postgres" }],
+                },
+              ],
+              memoryRelationships: [],
+              entityRelationships: [],
+              mutations: [],
+            };
+          },
+        },
+      },
+    );
+
+    expect(episode).toBe(`[chunk 0]\n${LATER}`);
+    expect(context).toBe(EARLIER);
+    const [row] = await db
+      .select()
+      .from(schema.evidence)
+      .where(eq(schema.evidence.chunkId, chunkId));
+    expect(TEXT.slice(row.startOffset ?? 0, row.endOffset ?? 0)).toBe(
+      "chose Postgres",
+    );
   });
 });
