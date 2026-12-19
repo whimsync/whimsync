@@ -5,11 +5,13 @@ import { CHUNK_SIZE } from "./types";
 export const normalizeContent = (text: string) =>
   text.replace(/\r\n/g, "\n").trim();
 
-/** SHA-256 of a source's ingestion texts, normalized and newline-joined. */
+/** A source's ingestion texts, normalized and newline-joined. */
+export const joinedContent = (texts: string[]) =>
+  texts.map(normalizeContent).join("\n");
+
+/** SHA-256 of `joinedContent`. */
 export function sourceContentHash(texts: string[]): string {
-  return createHash("sha256")
-    .update(texts.map(normalizeContent).join("\n"))
-    .digest("hex");
+  return createHash("sha256").update(joinedContent(texts)).digest("hex");
 }
 
 /** Only plain prose is merged: other formats are split along their structure. */

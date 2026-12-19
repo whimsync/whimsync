@@ -210,7 +210,8 @@ Table sources {
   summary text [note: 'Summarizes the whole source across appends']
   metadata jsonb [not null, default: `'{}'::jsonb`, note: 'Source-level metadata; merged onto extracted memory_claims.metadata']
   task_type task_type [not null, default: 'memory', note: 'task_type of the latest ingestion']
-  content_hash text [note: 'SHA-256 of the normalized content, for append deduplication']
+  content_hash text [note: 'SHA-256 of the normalized content, for append deduplication; null after an append until needed']
+  content_length integer [note: 'Length of the normalized content']
   last_ingested_at timestamptz [note: 'Last time an ingestion of this source finished indexing (debounce telemetry)']
 
   created_at timestamptz [not null, default: `now()`]

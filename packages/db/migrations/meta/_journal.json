@@ -64,6 +64,13 @@
       "when": 1797612413918,
       "tag": "0008_source_scoped_chunks",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797646433995,
+      "tag": "0009_source_content_length",
+      "breakpoints": true
     }
   ]
 }

@@ -1,3 +1,4 @@
+import { extname } from "node:path";
 import type { IngestionJobScope } from "@whimsync/core";
 import {
   and,
@@ -7,13 +8,17 @@ import {
   eq,
   inArray,
   lockNextChunkIndex,
+  ne,
+  notInArray,
   schema,
   sql,
 } from "@whimsync/db";
+import { isCoalescable } from "./appendPlan";
 import type {
   AppendContext,
   ChunkItem,
   InsertedChunkRecord,
+  SourceContent,
   TailChunk,
   TailUpdate,
 } from "./types";
@@ -132,7 +137,10 @@ export class ChunkerRepository {
    */
   async getAppendContext(sourceId: string): Promise<AppendContext> {
     const [source] = await db
-      .select({ contentHash: schema.sources.contentHash })
+      .select({
+        contentHash: schema.sources.contentHash,
+        contentLength: schema.sources.contentLength,
+      })
       .from(schema.sources)
       .where(eq(schema.sources.id, sourceId));
     const [tail] = await db
@@ -141,6 +149,19 @@ export class ChunkerRepository {
       .where(eq(schema.chunks.sourceId, sourceId))
       .orderBy(desc(schema.chunks.chunkIndex))
       .limit(1);
+    const tailOrigins = tail
+      ? await db
+          .select({
+            fileName: schema.ingestions.fileName,
+            sourceType: schema.ingestions.sourceType,
+          })
+          .from(schema.ingestionChunks)
+          .innerJoin(
+            schema.ingestions,
+            eq(schema.ingestions.id, schema.ingestionChunks.ingestionId),
+          )
+          .where(eq(schema.ingestionChunks.chunkId, tail.id))
+      : [];
     const contributions = await db
       .select({
         rawText: schema.ingestions.rawText,
@@ -158,12 +179,53 @@ export class ChunkerRepository {
       .orderBy(asc(schema.ingestions.completedAt));
     return {
       contentHash: source?.contentHash ?? null,
-      tail: tail ?? null,
+      contentLength: source?.contentLength ?? null,
+      tail: tail
+        ? {
+            ...tail,
+            // Binary documents are parsed to Markdown
+            coalescable: tailOrigins.every(
+              (o) =>
+                o.sourceType !== "text_file" ||
+                isCoalescable(extname(o.fileName ?? "")),
+            ),
+          }
+        : null,
       contributions: contributions.map((c) => ({
         rawText: c.rawText,
         storageKey: c.markdownStorageKey ?? c.rawStorageKey,
       })),
     };
+  }
+
+  /**
+   * Whether an ingestion received before this one is still being processed.
+   * One untouched for an hour is taken to be lost and is not waited for; this
+   * one is touched so that later ones keep waiting for it.
+   */
+  async hasEarlierInFlight(
+    sourceId: string,
+    ingestionId: string,
+  ): Promise<boolean> {
+    const { ingestions } = schema;
+    const [earlier] = await db
+      .select({ id: ingestions.id })
+      .from(ingestions)
+      .where(
+        and(
+          eq(ingestions.sourceId, sourceId),
+          notInArray(ingestions.status, ["completed", "failed"]),
+          sql`${ingestions.updatedAt} > now() - interval '1 hour'`,
+          sql`(${ingestions.createdAt}, ${ingestions.id}) < (SELECT created_at, id FROM ${ingestions} WHERE id = ${ingestionId})`,
+        ),
+      )
+      .limit(1);
+    if (!earlier) return false;
+    await db
+      .update(ingestions)
+      .set({ updatedAt: new Date() })
+      .where(eq(ingestions.id, ingestionId));
+    return true;
   }
 
   /**
@@ -173,18 +235,24 @@ export class ChunkerRepository {
    */
   async completeDuplicate(params: {
     scope: IngestionJobScope;
-    contentHash: string;
+    contentLength: number;
     taskType: "memory" | "only_rag";
   }): Promise<boolean> {
-    const { scope, contentHash, taskType } = params;
+    const { scope, contentLength, taskType } = params;
     const now = new Date();
     return db.transaction(async (tx) => {
       await lockNextChunkIndex(tx, scope.sourceId);
       const [source] = await tx
-        .select({ contentHash: schema.sources.contentHash })
+        .select({ contentLength: schema.sources.contentLength })
         .from(schema.sources)
         .where(eq(schema.sources.id, scope.sourceId));
-      if (source?.contentHash !== contentHash) return false;
+      // A null length was computed by the caller from the ingestions
+      if (
+        source?.contentLength !== null &&
+        source?.contentLength !== contentLength
+      ) {
+        return false;
+      }
 
       if (taskType === "memory") {
         const upgraded = await tx
@@ -284,10 +352,13 @@ export class ChunkerRepository {
     records: { id: string; embedding: number[] }[];
     insert?: InsertedChunkRecord[];
     taskType: "memory" | "only_rag";
-    contentHash?: string | null;
+    content?: SourceContent;
     tail?: TailUpdate;
     // The source state the append was planned against
-    expected?: { contentHash: string | null; tail: TailChunk | null };
+    expected?: {
+      contentLength: number | null;
+      tail: Omit<TailChunk, "coalescable"> | null;
+    };
   }): Promise<boolean> {
     const { scope, records, insert, taskType, tail, expected } = params;
     const dream: "skipped" | "pending" =
@@ -310,7 +381,7 @@ export class ChunkerRepository {
       if (current?.status === "completed") return true;
       if (expected) {
         const [source] = await tx
-          .select({ contentHash: schema.sources.contentHash })
+          .select({ contentLength: schema.sources.contentLength })
           .from(schema.sources)
           .where(eq(schema.sources.id, scope.sourceId));
         const [last] = await tx
@@ -320,7 +391,7 @@ export class ChunkerRepository {
           .orderBy(desc(schema.chunks.chunkIndex))
           .limit(1);
         if (
-          source?.contentHash !== expected.contentHash ||
+          source?.contentLength !== expected.contentLength ||
           last?.id !== expected.tail?.id ||
           last?.rawText !== expected.tail?.rawText ||
           last?.status !== expected.tail?.status
@@ -406,12 +477,28 @@ export class ChunkerRepository {
           completedAt: now,
         })
         .where(eq(schema.ingestions.id, scope.ingestionId));
+      let { content } = params;
+      if (content && !expected) {
+        // Not an append: if the source holds other ingestions after all, this
+        // text alone does not describe it
+        const [other] = await tx
+          .select({ id: schema.ingestionChunks.id })
+          .from(schema.ingestionChunks)
+          .where(
+            and(
+              eq(schema.ingestionChunks.sourceId, scope.sourceId),
+              ne(schema.ingestionChunks.ingestionId, scope.ingestionId),
+            ),
+          )
+          .limit(1);
+        if (other) content = { length: null, hash: null };
+      }
       await tx
         .update(schema.sources)
         .set({
           lastIngestedAt: now,
-          ...(params.contentHash !== undefined
-            ? { contentHash: params.contentHash }
+          ...(content
+            ? { contentHash: content.hash, contentLength: content.length }
             : {}),
         })
         .where(eq(schema.sources.id, scope.sourceId));

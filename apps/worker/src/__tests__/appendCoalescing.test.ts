@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { asc, db, eq, schema } from "@whimsync/db";
+import { DelayedError } from "bullmq";
 import { chunkerEngine, chunkerRepository } from "../chunking";
 import { CHUNK_SIZE } from "../chunking/types";
 import { handleChunkingJob } from "../services/chunkingHandler";
@@ -14,56 +15,106 @@ let scope: WorkerTestScope;
 let embedded: string[] = [];
 let scheduled = 0;
 
-/** Runs the chunking job of a new inline ingestion of the scope's source. */
-async function ingest(
+interface IngestOptions {
+  /** Upload as this file, kept in object storage, instead of inline text. */
+  fileName?: string;
+  /** Holds the embedding call back, as a slow provider would. */
+  embedDelayMs?: number;
+}
+
+const stored = new Map<string, string>();
+let storageReads = 0;
+
+async function createIngestion(
   text: string,
   operation: "create" | "append" = "append",
   taskType: "memory" | "only_rag" = "memory",
+  { fileName }: IngestOptions = {},
 ): Promise<string> {
+  const key = fileName ? `test/${crypto.randomUUID()}/${fileName}` : null;
+  if (key) stored.set(key, text);
   const [ingestion] = await db
     .insert(schema.ingestions)
     .values({
       orgId: scope.orgId,
       workspaceId: scope.workspaceId,
       sourceId: scope.sourceId,
-      sourceType: "inline_text",
-      rawText: text,
+      sourceType: key ? "text_file" : "inline_text",
+      rawText: key ? null : text,
+      rawStorageKey: key,
+      fileName,
       operation,
       taskType,
     })
     .returning({ id: schema.ingestions.id });
-  await handleChunkingJob(
-    {
-      id: ingestion.id,
-      data: {
-        orgId: scope.orgId,
-        workspaceId: scope.workspaceId,
-        sourceId: scope.sourceId,
-        ingestionId: ingestion.id,
-        sourceType: "inline_text",
-        rawTextInline: text,
-        fileExtension: ".txt",
-      },
-      attemptsMade: 0,
-      opts: {},
-    },
-    {
-      repo: chunkerRepository,
-      getObjectAsString: async () => "",
-      split: (source, options) => chunkerEngine.process(source, options),
-      embedBatch: async (texts) => {
-        embedded.push(...texts);
-        return texts.map(() => Array(768).fill(0.1));
-      },
-      schedule: async () => {
-        scheduled++;
-        return { delayMs: 0, scheduled: true };
-      },
-      queue: {} as never,
-      scheduleConfig: {} as never,
-    },
-  );
   return ingestion.id;
+}
+
+/** Runs an ingestion's chunking job, again whenever it defers, like the queue. */
+async function runJob(
+  ingestionId: string,
+  text: string,
+  { fileName, embedDelayMs }: IngestOptions = {},
+): Promise<string> {
+  const extension = fileName
+    ? fileName.slice(fileName.lastIndexOf("."))
+    : ".txt";
+  for (;;) {
+    try {
+      await handleChunkingJob(
+        {
+          id: ingestionId,
+          data: {
+            orgId: scope.orgId,
+            workspaceId: scope.workspaceId,
+            sourceId: scope.sourceId,
+            ingestionId,
+            sourceType: "inline_text",
+            rawTextInline: text,
+            fileExtension: extension,
+          },
+          attemptsMade: 0,
+          opts: {},
+        },
+        {
+          repo: chunkerRepository,
+          getObjectAsString: async (key) => {
+            storageReads++;
+            return stored.get(key) ?? "";
+          },
+          split: (source, options) => chunkerEngine.process(source, options),
+          embedBatch: async (texts) => {
+            if (embedDelayMs) await Bun.sleep(embedDelayMs);
+            embedded.push(...texts);
+            return texts.map(() => Array(768).fill(0.1));
+          },
+          schedule: async () => {
+            scheduled++;
+            return { delayMs: 0, scheduled: true };
+          },
+          defer: async () => {
+            throw new DelayedError();
+          },
+          queue: {} as never,
+          scheduleConfig: {} as never,
+        },
+      );
+      return ingestionId;
+    } catch (err) {
+      if (!(err instanceof DelayedError)) throw err;
+      await Bun.sleep(10);
+    }
+  }
+}
+
+async function ingest(
+  text: string,
+  operation: "create" | "append" = "append",
+  taskType: "memory" | "only_rag" = "memory",
+  options: IngestOptions = {},
+): Promise<string> {
+  const id = await createIngestion(text, operation, taskType, options);
+  return runJob(id, text, options);
 }
 
 const chunkRows = () =>
@@ -84,6 +135,7 @@ describe("Appending to a source", () => {
     scope = await seedWorkerScope();
     embedded = [];
     scheduled = 0;
+    storageReads = 0;
   });
 
   afterEach(async () => {
@@ -147,5 +199,78 @@ describe("Appending to a source", () => {
     expect(slice?.dreamPendingAt).not.toBeNull();
     expect((await getIngestion(first)).dreamingStatus).toBe("pending");
     expect(scheduled).toBe(1);
+  });
+
+  const contents = async () =>
+    (await chunkRows()).map((c) => c.rawText).join("\n");
+
+  test("stores appends in the order sent, not the order they finish", async () => {
+    await ingest("Start.", "create");
+    const first = await createIngestion("sent first");
+    const second = await createIngestion("sent second");
+
+    await Promise.all([
+      runJob(first, "sent first", { embedDelayMs: 50 }),
+      runJob(second, "sent second"),
+    ]);
+
+    expect(await contents()).toBe("Start.\nsent first\nsent second");
+  });
+
+  test("an append waits for the create, so a later repeat of it is kept", async () => {
+    const create = await createIngestion("alpha", "create");
+    const append = await createIngestion("beta");
+    await Promise.all([
+      runJob(append, "beta"),
+      runJob(create, "alpha", { embedDelayMs: 50 }),
+    ]);
+
+    await ingest("alpha");
+
+    expect((await contents()).split("\n")).toEqual(["alpha", "beta", "alpha"]);
+  });
+
+  test("a repeat of everything appended so far writes nothing", async () => {
+    await ingest("alpha", "create");
+    await ingest("beta");
+    await ingest("alpha\nbeta");
+
+    expect(await contents()).toBe("alpha\nbeta");
+  });
+
+  test("does not re-read stored files to append to a source", async () => {
+    await ingest("One.", "create", "memory", { fileName: "a.txt" });
+    await ingest("Two.", "append", "memory", { fileName: "b.txt" });
+    storageReads = 0;
+
+    await ingest("A third, longer than the rest.");
+
+    expect(storageReads).toBe(0);
+  });
+
+  test("keeps exact offsets for CRLF text that overflows the last chunk", async () => {
+    await ingest("Opening note.", "create");
+    const text = "word word word\r\n".repeat(300);
+    const id = await ingest(text);
+
+    const overflow = (await chunkRows()).slice(1);
+    expect(overflow.length).toBeGreaterThan(0);
+    for (const chunk of overflow) {
+      expect(chunk.offsetsApproximate).toBe(false);
+      expect(
+        text.slice(chunk.chunkStartOffset, chunk.chunkEndOffset),
+      ).toContain(chunk.rawText.slice(0, 40));
+      expect(chunk.chunkStartOffset).toBeGreaterThan(0);
+    }
+    expect((await getIngestion(id)).status).toBe("completed");
+  });
+
+  test("does not merge prose into a chunk of a CSV file", async () => {
+    await ingest("name,age\nAda,36", "create", "memory", {
+      fileName: "people.csv",
+    });
+    await ingest("A note about Ada.");
+
+    expect(await chunkRows()).toHaveLength(2);
   });
 });

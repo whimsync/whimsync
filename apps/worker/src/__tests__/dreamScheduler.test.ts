@@ -589,10 +589,12 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
       loadIngestionChunks: async () => [],
       getAppendContext: async () => ({
         contentHash: null,
+        contentLength: null,
         tail: null,
         contributions: [],
       }),
       completeDuplicate: async () => true,
+      hasEarlierInFlight: async () => false,
       markStatusChunking: async () => {
         calls.push("markStatusChunking");
       },
@@ -649,6 +651,9 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
     },
     queue: new FakeConsolidationQueue(),
     scheduleConfig: schedule,
+    defer: async (): Promise<never> => {
+      throw new Error("should not defer");
+    },
   });
 
   test.each([
@@ -729,6 +734,9 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
         },
         queue: new FakeConsolidationQueue(),
         scheduleConfig: schedule,
+        defer: async (): Promise<never> => {
+          throw new Error("should not defer");
+        },
       },
     );
 
@@ -752,6 +760,9 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
           },
           queue: new FakeConsolidationQueue(),
           scheduleConfig: schedule,
+          defer: async (): Promise<never> => {
+            throw new Error("should not defer");
+          },
         },
       ),
     ).rejects.toThrow("redis down");

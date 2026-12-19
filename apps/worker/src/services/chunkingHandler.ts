@@ -4,9 +4,10 @@ import type {
   DreamingConfig,
   IngestionJobScope,
 } from "@whimsync/core";
-import type { Job } from "bullmq";
+import { DelayedError, type Job } from "bullmq";
 import {
   isCoalescable,
+  joinedContent,
   normalizeContent,
   sourceContentHash,
   splitForTail,
@@ -16,6 +17,7 @@ import {
   CHUNK_SIZE,
   type ChunkItem,
   type InsertedChunkRecord,
+  type SourceContent,
   type TailChunk,
   type TailUpdate,
 } from "../chunking/types";
@@ -43,16 +45,17 @@ export interface ChunkerRepoLike {
     records: { id: string; embedding: number[] }[];
     insert?: InsertedChunkRecord[];
     taskType: "memory" | "only_rag";
-    contentHash?: string | null;
+    content?: SourceContent;
     tail?: TailUpdate;
-    expected?: { contentHash: string | null; tail: TailChunk | null };
+    expected?: { contentLength: number | null; tail: TailChunk | null };
   }): Promise<boolean>;
   getAppendContext(sourceId: string): Promise<AppendContext>;
   completeDuplicate(params: {
     scope: IngestionJobScope;
-    contentHash: string;
+    contentLength: number;
     taskType: "memory" | "only_rag";
   }): Promise<boolean>;
+  hasEarlierInFlight(sourceId: string, ingestionId: string): Promise<boolean>;
   markFailed(ingestionId: string, errorMessage: string): Promise<void>;
   markDreamingScheduleFailed(
     ingestionId: string,
@@ -75,7 +78,14 @@ export interface ChunkingHandlerDeps {
   ) => Promise<{ delayMs: number; scheduled: boolean }>;
   queue: ConsolidationQueueLike;
   scheduleConfig: DreamingConfig["schedule"];
+  /** Puts the job back on the queue for later. Never returns. */
+  defer: () => Promise<never>;
 }
+
+const describeContent = (text: string): SourceContent => ({
+  length: normalizeContent(text).length,
+  hash: sourceContentHash([text]),
+});
 
 // Each retry means another writer changed the source while we embedded
 const MAX_APPEND_ATTEMPTS = 10;
@@ -96,28 +106,38 @@ async function indexAppend(
 ): Promise<void> {
   const { scope, sourceText, fileExtension, taskType } = params;
   const incoming = normalizeContent(sourceText);
+  // Untrimmed line endings are kept, so chunk offsets match the document
+  const body = sourceText.trim();
 
   for (let attempt = 0; attempt < MAX_APPEND_ATTEMPTS; attempt++) {
     const context = await deps.repo.getAppendContext(scope.sourceId);
     const { tail } = context;
-    if (context.contentHash === sourceContentHash([sourceText])) {
-      const done = await deps.repo.completeDuplicate({
-        scope,
-        contentHash: context.contentHash,
-        taskType,
-      });
-      if (done) return;
-      continue;
+
+    // Earlier content is only read back when it could equal the incoming text:
+    // an unknown or identical length
+    let { contentLength, contentHash } = context;
+    if (contentLength === null || contentLength === incoming.length) {
+      if (contentLength === null || contentHash === null) {
+        const earlier = await Promise.all(
+          context.contributions.map((c) =>
+            c.rawText !== null
+              ? c.rawText
+              : deps.getObjectAsString(c.storageKey as string),
+          ),
+        );
+        contentLength = joinedContent(earlier).length;
+        contentHash = earlier.length ? sourceContentHash(earlier) : null;
+      }
+      if (contentHash === sourceContentHash([sourceText])) {
+        const done = await deps.repo.completeDuplicate({
+          scope,
+          contentLength,
+          taskType,
+        });
+        if (done) return;
+        continue;
+      }
     }
-
-    const earlier = await Promise.all(
-      context.contributions.map((c) =>
-        c.rawText !== null
-          ? c.rawText
-          : deps.getObjectAsString(c.storageKey as string),
-      ),
-    );
-
     let head = "";
     let rest = sourceText;
     let chunks = await deps.split(sourceText, { fileExtension });
@@ -125,10 +145,11 @@ async function indexAppend(
       tail?.status === "completed" &&
       tail.headingPath === null &&
       tail.rawText.length < CHUNK_SIZE &&
+      tail.coalescable &&
       isCoalescable(fileExtension) &&
       chunks.every((c) => !c.headingPath)
     ) {
-      const parts = splitForTail(tail.rawText.length, incoming);
+      const parts = splitForTail(tail.rawText.length, body);
       if (parts.head) {
         head = parts.head;
         rest = parts.rest;
@@ -174,8 +195,15 @@ async function indexAppend(
               sliceStart: tail.rawText.length + 1,
             }
           : undefined,
-      contentHash: sourceContentHash([...earlier, sourceText]),
-      expected: { contentHash: context.contentHash, tail },
+      // Hashing more than one text would mean reading them all back, so the
+      // hash is left for a later append that needs it
+      content: {
+        length: contentLength
+          ? contentLength + 1 + incoming.length
+          : incoming.length,
+        hash: contentLength ? null : sourceContentHash([sourceText]),
+      },
+      expected: { contentLength: context.contentLength, tail },
     });
     if (persisted) return;
   }
@@ -215,6 +243,16 @@ export async function handleChunkingJob(
     const settings = await deps.repo.getIngestionSettings(ingestionId);
     indexed = settings.status === "completed";
 
+    // Appends take their place in the source in the order they were received
+    if (
+      !indexed &&
+      !preChunked &&
+      settings.operation === "append" &&
+      (await deps.repo.hasEarlierInFlight(sourceId, ingestionId))
+    ) {
+      await deps.defer();
+    }
+
     if (!indexed) {
       if (preChunked) {
         const existing = await deps.repo.loadIngestionChunks(ingestionId);
@@ -232,10 +270,10 @@ export async function handleChunkingJob(
           })),
           taskType: settings.taskType,
           // An append's earlier content is unknown here, so leave it unset
-          contentHash:
+          content:
             settings.operation === "append"
-              ? null
-              : sourceContentHash(existing.map((c) => c.rawText)),
+              ? { length: null, hash: null }
+              : describeContent(existing.map((c) => c.rawText).join("\n")),
         });
       } else {
         await deps.repo.markStatusChunking(ingestionId);
@@ -292,7 +330,7 @@ export async function handleChunkingJob(
               embedding: embeddings[i] as number[],
             })),
             taskType: settings.taskType,
-            contentHash: sourceContentHash([sourceText]),
+            content: describeContent(sourceText),
           });
         }
       }
@@ -314,6 +352,7 @@ export async function handleChunkingJob(
       );
     }
   } catch (err) {
+    if (err instanceof DelayedError) throw err;
     console.error(
       `[ChunkerConsumer] Chunking failed for ingestion ${ingestionId} (attempt ${job.attemptsMade + 1}/${job.opts.attempts ?? 1}):`,
       err,
