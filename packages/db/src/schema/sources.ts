@@ -55,6 +55,15 @@ export const sources = pgTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default({}),
+    // `taskType` of the latest ingestion
+    taskType: taskTypeEnum("task_type").notNull().default("memory"),
+    // SHA-256 of the source's normalized concatenated content, for
+    // whole-source append deduplication. Null after an append: it is worked
+    // out again only when needed
+    contentHash: text("content_hash"),
+    // Length of the text `content_hash` covers, so an append only reads it
+    // back when it could be a duplicate
+    contentLength: integer("content_length"),
     // Last time an ingestion of this source finished indexing (debounce telemetry)
     lastIngestedAt: timestamp("last_ingested_at", { withTimezone: true }),
 
@@ -147,7 +156,7 @@ export const ingestions = pgTable(
     completedAt: timestamp("completed_at", { withTimezone: true }),
   },
   (table) => [
-    // Target of chunks' (ingestion_id, source_id) composite FK
+    // Target of ingestion_chunks' (ingestion_id, source_id) composite FK
     unique("ingestions_id_source_key").on(table.id, table.sourceId),
     index("ingestions_source_created_idx").on(table.sourceId, table.createdAt),
     index("ingestions_scope_status_created_idx").on(
@@ -162,11 +171,17 @@ export const ingestions = pgTable(
       table.fileHash,
     ),
     index("ingestions_created_by_idx").on(table.createdByUserId),
-    // No duplicate upload within one source; failed runs may be retried
-    uniqueIndex("ingestions_source_file_hash_idx")
+    // No duplicate upload within one source; failed runs may be retried, and
+    // a file may be parsed again at another tier
+    uniqueIndex("ingestions_source_file_hash_untiered_idx")
       .on(table.sourceId, table.fileHash)
       .where(
-        sql`${table.fileHash} IS NOT NULL AND ${table.status} <> 'failed'`,
+        sql`${table.fileHash} IS NOT NULL AND ${table.parsingTier} IS NULL AND ${table.status} <> 'failed'`,
+      ),
+    uniqueIndex("ingestions_source_file_hash_tier_idx")
+      .on(table.sourceId, table.fileHash, table.parsingTier)
+      .where(
+        sql`${table.fileHash} IS NOT NULL AND ${table.parsingTier} IS NOT NULL AND ${table.status} <> 'failed'`,
       ),
     foreignKey({
       name: "fk_ingestion_source",

@@ -29,6 +29,10 @@ export interface ChunkingJobData extends IngestionJobScope {
    * splitting and only embed, index and schedule dreaming.
    */
   preChunked?: boolean;
+  // Ingestion of identical bytes whose chunks and embeddings can be reused
+  cachedIngestionId?: string;
+  // The ingestion is already indexed as `only_rag`: only make it dreamable
+  upgradeToMemory?: boolean;
 }
 
 export interface CitationBBoxJobData {

@@ -25,8 +25,9 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
      - JSON: Object/array boundary-aware splitting.
      - Plain Text: Paragraph and sentence fallback splitting.
   3. Computes sequential monotonic character offsets (`chunkStartOffset`, `chunkEndOffset`). Chunks that cannot be located are placed directly after the previous chunk.
-  4. Embeds every chunk (768-dim, batched) before writing anything, then in one transaction inserts the chunks with their embeddings and completes the ingestion (`status = completed`: chunks are searchable). `dream_status` is `pending` for `memory` ingestions and `skipped` for `only_rag`. Failures record `error_message` and `completed_at`.
-  5. For `memory` ingestions, schedules consolidation per source (`dream:{workspaceId}:{sourceId}`): `instant` (or buffers hitting `15` pending chunks / `3000` approx tokens) runs or promotes immediately; smaller `dynamic` buffers debounce for `3 min` inactivity, clamped by a `15 min` max-wait ceiling from the oldest pending chunk (`DreamingConfig.schedule`). Retries skip splitting/inserting if the ingestion is already `completed`.
+  4. Embeds every chunk (768-dim, batched) before writing anything, then in one transaction inserts the chunks with their embeddings and completes the ingestion (`status = completed`: chunks are searchable). `ingestion_chunks.dream_status` is `pending` for `memory` ingestions and `skipped` for `only_rag`. Failures record `error_message` and `completed_at`.
+  5. `mode: "append"` ingestions skip content the source already holds (`sources.content_hash`; a `memory` repeat of `only_rag` content becomes `pending`). Otherwise plain, heading-less text first fills the source's last chunk up to `CHUNK_SIZE`, and only the changed and new chunks are embedded.
+  6. For `memory` ingestions, schedules consolidation per source (`dream:{workspaceId}:{sourceId}`): `instant` (or buffers hitting `15` pending chunks / `3000` approx tokens) runs or promotes immediately; smaller `dynamic` buffers debounce for `3 min` inactivity, clamped by a `15 min` max-wait ceiling from the oldest pending chunk (`DreamingConfig.schedule`). Retries skip splitting/inserting if the ingestion is already `completed`.
 - `preChunked` jobs (the API's inline fast path) skip steps 1-3 and only embed the existing chunk.
 
 ### 2. Consolidation Consumer (`consolidationConsumer.ts`)
@@ -34,7 +35,7 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
 - **Payload:** `ConsolidationJobData` (`orgId`, `workspaceId`, `sourceId`, `mode`, optional `ingestionId`)
 - **Config:** `resolveDreamingConfig(process.env)` (`DREAM_*` env vars, see `.env.example`); whimsync-evals drives the same pipeline with per-run overrides.
 - **Workflow** (`cognitive/dreamRun.ts` around the pure `runDreamPipeline`):
-  1. Atomically claims every `pending` chunk of the source (`dream_status = queued`); chunks arriving meanwhile wait for the next run.
+  1. Atomically claims every `pending` chunk of the source (`ingestion_chunks.dream_status = queued`); chunks arriving meanwhile wait for the next run.
   2. Step 4a (`noiseGate.ts`): scores batches of chunks (`chunks[]` + `rubrics`) with TypeSafe Jev; chunks below the threshold become `filtered` (score kept in `dream_score`). Fails open.
   3. Step 4b (`contextPrep.ts`): groups kept chunks up to `maxGroupChunks` (`25`, without splitting on filtered gaps) and attaches a filtered predecessor as read-only context when `attachPrevChunk` is enabled.
   4. Step 4c (`claimPersistence.fetchCandidateClaims`): reuses unit chunk embeddings (mean-pooled + L2-normalized across multi-chunk units) for `pgvector` HNSW (`hnsw.iterative_scan = 'relaxed_order'`) fused via RRF with ParadeDB BM25 (`|||`) and optional latest source claims (`hybrid` | `hybrid_recent`), excluding non-active and expired (`forget_after`) claims.

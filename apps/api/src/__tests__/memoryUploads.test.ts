@@ -227,12 +227,14 @@ describe("memoryIngestService.ingestFiles", () => {
     const [balanced] = await ingest([file("copy.pdf")], { tier: "balanced" });
     const [max] = await ingest([file("copy2.pdf")], { tier: "max" });
 
-    // Raw bytes are shared either way; no second upload happens
+    // Raw bytes are shared either way; no second upload happens.
+    // A `max` parse serves a `balanced` request
     expect(
       (storageService.uploadFile as Mock<typeof storageService.uploadFile>).mock
         .calls.length,
     ).toBe(uploads);
-    expect(balanced.parseCacheHit).toBe(false);
+    expect(balanced.parseCacheHit).toBe(true);
+    expect((await getIngestion(balanced.ingestionId)).parsingTier).toBe("max");
     expect((await getIngestion(balanced.ingestionId)).rawStorageKey).toBe(
       parsed.rawStorageKey,
     );
@@ -275,6 +277,45 @@ describe("memoryIngestService.ingestFiles", () => {
     expect((await getIngestion(fourth.ingestionId)).markdownStorageKey).toBe(
       `uploads/${second.ingestionId}/document.md`,
     );
+  });
+
+  test("a `max` re-upload of a `balanced` file in the same source parses again", async () => {
+    const id = crypto.randomUUID();
+    const file = () => new File([`%PDF-1.4 ${id}`], "upgrade.pdf");
+    const target = { customId: `doc_${id}` };
+
+    const [balanced] = await ingest([file()], target);
+    const [max] = await ingest([file()], { ...target, tier: "max" });
+    const [again] = await ingest([file()], target);
+
+    expect(max.status).toBe("processing");
+    expect(max.ingestionId).not.toBe(balanced.ingestionId);
+    expect(again.status).toBe("existing");
+  });
+
+  test("a `memory` re-upload of `only_rag` bytes queues the upgrade once indexed", async () => {
+    const content = `# Upgrade ${crypto.randomUUID()}`;
+    const customId = `doc_${crypto.randomUUID()}`;
+    const upload = (taskType: "memory" | "only_rag") =>
+      ingest([textFile("upgrade.md", content)], { customId, taskType });
+    const jobs = () =>
+      (chunkingQueue.add as Mock<typeof chunkingQueue.add>).mock.calls.map(
+        (call) => call[1],
+      );
+
+    const [first] = await upload("only_rag");
+    await db
+      .update(schema.ingestions)
+      .set({ status: "completed" })
+      .where(eq(schema.ingestions.id, first.ingestionId));
+    const [second] = await upload("memory");
+    await upload("memory");
+
+    expect(second.status).toBe("existing");
+    expect((await getIngestion(first.ingestionId)).taskType).toBe("memory");
+    expect(jobs().filter((job) => job.upgradeToMemory)).toEqual([
+      expect.objectContaining({ ingestionId: first.ingestionId }),
+    ]);
   });
 
   test("replace keeps artifacts another source still references", async () => {

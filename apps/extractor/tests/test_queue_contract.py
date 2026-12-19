@@ -42,8 +42,9 @@ def test_produced_chunking_jobs_satisfy_the_typescript_contract():
     contract = _ts_interface("ChunkingJobData")
     produced = _aliases(ChunkingJobData)
 
-    # Set by the API's inline fast path only; the extractor never sends it
-    assert set(produced) == set(contract) - {"preChunked"}
+    # Set by the API only; the extractor never sends them
+    api_only = {"preChunked", "cachedIngestionId", "upgradeToMemory"}
+    assert set(produced) == set(contract) - api_only
 
     job = ChunkingJobData(org_id="o", workspace_id="w", source_id="s", ingestion_id="i")
     sent = job.model_dump(by_alias=True, exclude_none=True)

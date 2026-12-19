@@ -6,7 +6,7 @@ import {
   type DocumentParsingJobData,
   type IngestionJobScope,
 } from "@whimsync/core";
-import { type Database, db, schema } from "@whimsync/db";
+import { type Database, db, lockNextChunkIndex, schema } from "@whimsync/db";
 import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
 import { FAST_PATH_CHAR_LIMIT } from "../config/constants";
 import { NotFoundError, ServiceUnavailableError } from "../lib/errors";
@@ -69,6 +69,8 @@ export interface FileIngestResult {
   sourceId: string;
   ingestionId: string;
   // `failed`: stored but not queued; uploading the file again starts a new run
+  // `existing` may still start Stage 4, when a `memory` upload matches bytes
+  // indexed as `only_rag`
   status: "processing" | "existing" | "failed";
   // True when Stage 2 artifacts of identical bytes were reused from the workspace
   parseCacheHit: boolean;
@@ -85,16 +87,19 @@ export class MemoryIngestService {
    * Ingest plain text into a source. Enforces the fast-path threshold:
    * - <= FAST_PATH_CHAR_LIMIT chars: one chunk inserted here; the chunker
    *   only embeds it and schedules dreaming (`preChunked`)
-   * - longer text: sent to the chunker
+   * - longer text, and every append: sent to the chunker
    */
   async ingestText(input: IngestTextInput): Promise<IngestTextResult> {
-    const isFastPath = input.text.length <= FAST_PATH_CHAR_LIMIT;
-
     const { scope, chunkId, released } = await db.transaction(async (tx) => {
       const { source, operation, released } = await this.resolveSource(
         tx,
         input,
       );
+
+      // Appends always go to the chunker, which may merge them into the
+      // source's last chunk or drop them as duplicates
+      const isFastPath =
+        operation !== "append" && input.text.length <= FAST_PATH_CHAR_LIMIT;
 
       const [ingestion] = await tx
         .insert(schema.ingestions)
@@ -127,16 +132,26 @@ export class MemoryIngestService {
       const [chunk] = await tx
         .insert(schema.chunks)
         .values({
-          ...scope,
-          chunkIndex: 0,
+          orgId: scope.orgId,
+          workspaceId: scope.workspaceId,
+          sourceId: scope.sourceId,
+          chunkIndex: await lockNextChunkIndex(tx, source.id),
           chunkStartOffset: 0,
           chunkEndOffset: input.text.length,
           rawText: input.text,
-          // Not dreamable until the chunker has indexed it and set the task's
-          // dream status, so a running consolidation cannot claim it early
-          dreamStatus: "skipped",
         })
         .returning({ id: schema.chunks.id });
+      await tx.insert(schema.ingestionChunks).values({
+        sourceId: scope.sourceId,
+        ingestionId: scope.ingestionId,
+        chunkId: chunk.id,
+        chunkStartOffset: 0,
+        chunkEndOffset: input.text.length,
+        taskType: input.taskType ?? "memory",
+        // Not dreamable until the chunker has indexed it and set the task's
+        // dream status, so a running consolidation cannot claim it early
+        dreamStatus: "skipped",
+      });
 
       return { scope, chunkId: chunk.id, released };
     });
@@ -218,6 +233,14 @@ export class MemoryIngestService {
       sharedSourceId = sharedTarget ? prepared.source.id : undefined;
 
       if (prepared.kind === "existing") {
+        if (prepared.upgrade) {
+          await this.enqueueUpgrade({
+            orgId: input.orgId,
+            workspaceId: input.workspaceId,
+            sourceId: prepared.source.id,
+            ingestionId: prepared.ingestionId,
+          });
+        }
         results.push({
           fileName: file.name,
           sourceId: prepared.source.id,
@@ -253,6 +276,7 @@ export class MemoryIngestService {
           storageKey: prepared.markdownStorageKey ?? prepared.rawStorageKey,
           fileName: file.name,
           fileExtension: prepared.markdownStorageKey ? ".md" : ext,
+          cachedIngestionId: prepared.cachedIngestionId,
         };
         return chunkingQueue.add(CHUNKING_QUEUE, jobPayload);
       });
@@ -304,6 +328,30 @@ export class MemoryIngestService {
   }
 
   /**
+   * Queues Stage 4 for an indexed ingestion that was just switched to
+   * `memory`. If that fails, the switch is undone so a retry can redo it.
+   */
+  private async enqueueUpgrade(scope: IngestionJobScope): Promise<void> {
+    try {
+      await chunkingQueue.add(CHUNKING_QUEUE, {
+        ...scope,
+        sourceType: "text_file",
+        upgradeToMemory: true,
+      });
+    } catch (err) {
+      console.error(
+        `[MemoryIngest] Failed to enqueue upgrade of ${scope.ingestionId}:`,
+        err,
+      );
+      await db
+        .update(schema.ingestions)
+        .set({ taskType: "only_rag", updatedAt: new Date() })
+        .where(eq(schema.ingestions.id, scope.ingestionId));
+      throw new ServiceUnavailableError(ENQUEUE_FAILED_MESSAGE);
+    }
+  }
+
+  /**
    * Resolves the source and inserts the ingestion row for one uploaded file.
    *
    * Object storage I/O never runs inside the database transaction: novel bytes
@@ -346,6 +394,7 @@ export class MemoryIngestService {
             source: Source;
             ingestionId: string;
             released: ReleasedIngestion[];
+            upgrade: boolean;
           }
         | {
             kind: "new";
@@ -354,6 +403,7 @@ export class MemoryIngestService {
             released: ReleasedIngestion[];
             rawStorageKey: string;
             markdownStorageKey: string | null;
+            cachedIngestionId?: string;
           };
       try {
         prepared = await db.transaction(async (tx) => {
@@ -367,13 +417,34 @@ export class MemoryIngestService {
             tx,
             source.id,
             fileHash,
+            tier,
           );
           if (duplicate) {
+            // An unfinished run picks the new task type up when it commits; a
+            // finished one needs a job
+            const [switched] =
+              (input.taskType ?? "memory") === "memory"
+                ? await tx
+                    .update(schema.ingestions)
+                    .set({
+                      taskType: "memory",
+                      dreaming: input.dreaming ?? "dynamic",
+                      updatedAt: new Date(),
+                    })
+                    .where(
+                      and(
+                        eq(schema.ingestions.id, duplicate),
+                        eq(schema.ingestions.taskType, "only_rag"),
+                      ),
+                    )
+                    .returning({ status: schema.ingestions.status })
+                : [];
             return {
               kind: "existing" as const,
               source,
               ingestionId: duplicate,
               released,
+              upgrade: switched?.status === "completed",
             };
           }
 
@@ -387,6 +458,14 @@ export class MemoryIngestService {
             throw new ParseCacheGoneError();
           }
           const reuseParse = isBinary && Boolean(cached?.parseReusable);
+          // A reused `max` parse stays `max`, whatever tier was asked for
+          const parsedTier = reuseParse ? (cached?.parsingTier ?? tier) : tier;
+          // Chunks follow from the parsed text and the splitter the extension
+          // selects, so both must match
+          const reusableChunks =
+            (reuseParse || (!isBinary && cached)) &&
+            cached?.status === "completed" &&
+            getExtension(cached.fileName ?? "") === ext;
 
           await tx.insert(schema.ingestions).values({
             id: ingestionId,
@@ -410,7 +489,7 @@ export class MemoryIngestService {
             parseMetadata: reuseParse
               ? { ...(cached?.parseMetadata ?? {}), parseCacheHit: true }
               : {},
-            parsingTier: tier,
+            parsingTier: parsedTier,
             taskType: input.taskType ?? "memory",
             dreaming: input.dreaming ?? "dynamic",
           });
@@ -424,6 +503,7 @@ export class MemoryIngestService {
             markdownStorageKey: reuseParse
               ? (cached?.markdownStorageKey ?? null)
               : null,
+            cachedIngestionId: reusableChunks ? cached?.id : undefined,
           };
         });
       } catch (err) {
@@ -449,9 +529,9 @@ export class MemoryIngestService {
    * - `sourceId`: must exist in the workspace (404 otherwise).
    * - `customId`: reused when it exists, created otherwise.
    * - neither: a new source.
-   * `replace` deletes the source's previous ingestions (cascading to chunks
-   * and evidence) and claims (cascading to their edges), and resets the
-   * source's metadata and summary, before the new run.
+   * `replace` deletes the source's previous ingestions, chunks (cascading to
+   * evidence) and claims (cascading to their edges), and resets the source's
+   * metadata and summary, before the new run.
    *
    * `defaultTitle` (e.g. the uploaded file name) titles a new source and a
    * replaced one; appends only change the title when `title` is given.
@@ -512,6 +592,9 @@ export class MemoryIngestService {
       await tx
         .delete(schema.memoryClaims)
         .where(eq(schema.memoryClaims.sourceId, source.id));
+      await tx
+        .delete(schema.chunks)
+        .where(eq(schema.chunks.sourceId, source.id));
       const released = await tx
         .delete(schema.ingestions)
         .where(eq(schema.ingestions.sourceId, source.id))
@@ -528,7 +611,10 @@ export class MemoryIngestService {
         .set({
           title: newTitle ?? source.title,
           summary: null,
+          contentHash: null,
+          contentLength: null,
           metadata: target.metadata ?? {},
+          taskType: target.taskType ?? "memory",
           updatedAt: new Date(),
         })
         .where(eq(schema.sources.id, source.id))
@@ -539,6 +625,7 @@ export class MemoryIngestService {
     const [updated] = await tx
       .update(schema.sources)
       .set({
+        taskType: target.taskType ?? "memory",
         ...(target.title ? { title: target.title } : {}),
         ...(target.metadata
           ? {
@@ -553,14 +640,21 @@ export class MemoryIngestService {
     return { source: updated, operation: "append", released: [] };
   }
 
-  /** A non-failed ingestion of the same bytes in this source, if any. */
+  /**
+   * A non-failed ingestion of the same bytes in this source, if any. Asking for
+   * `max` when only `balanced` parses exist is not a duplicate.
+   */
   private async findLiveIngestionByHash(
     tx: Transaction,
     sourceId: string,
     fileHash: string,
+    tier: ParsingTier | null,
   ): Promise<string | undefined> {
-    const [row] = await tx
-      .select({ id: schema.ingestions.id })
+    const rows = await tx
+      .select({
+        id: schema.ingestions.id,
+        parsingTier: schema.ingestions.parsingTier,
+      })
       .from(schema.ingestions)
       .where(
         and(
@@ -569,14 +663,15 @@ export class MemoryIngestService {
           ne(schema.ingestions.status, "failed"),
         ),
       )
-      .limit(1);
-    return row?.id;
+      .orderBy(desc(schema.ingestions.createdAt));
+    return rows.find((row) => tier !== "max" || row.parsingTier !== "balanced")
+      ?.id;
   }
 
   /**
    * Latest non-failed ingestion of identical bytes in the workspace with a
    * stored raw file, preferring one whose Markdown can be reused
-   * (`parseReusable`): produced at the requested parsing tier, with no pages
+   * (`parseReusable`): produced at the requested parsing tier or `max`, with no pages
    * the extractor failed to read. With `lock`, the row is held `FOR KEY SHARE`
    * until the transaction ends, so it cannot be deleted meanwhile.
    */
@@ -591,11 +686,15 @@ export class MemoryIngestService {
       schema.ingestions;
     const parseReusable = sql<boolean>`(
       ${markdownStorageKey} IS NOT NULL
-      AND ${parsingTier} IS NOT DISTINCT FROM ${tier}
+      AND (${parsingTier} IS NOT DISTINCT FROM ${tier} OR ${parsingTier} = 'max')
       AND coalesce(${parseMetadata}->'failed_pages', '[]'::jsonb) = '[]'::jsonb
     )`;
     const query = executor
       .select({
+        id: schema.ingestions.id,
+        status: schema.ingestions.status,
+        fileName: schema.ingestions.fileName,
+        parsingTier,
         rawStorageKey: schema.ingestions.rawStorageKey,
         convertedPdfStorageKey: schema.ingestions.convertedPdfStorageKey,
         markdownStorageKey,
@@ -611,7 +710,12 @@ export class MemoryIngestService {
           isNotNull(schema.ingestions.rawStorageKey),
         ),
       )
-      .orderBy(desc(parseReusable), desc(schema.ingestions.createdAt))
+      // A finished run is preferred: its chunks can be reused too
+      .orderBy(
+        desc(parseReusable),
+        desc(sql`${schema.ingestions.status} = 'completed'`),
+        desc(schema.ingestions.createdAt),
+      )
       .limit(1);
     const [row] = await (options.lock ? query.for("key share") : query);
     return row;
@@ -626,6 +730,7 @@ function newSourceValues(target: SourceTarget, title: string | undefined) {
     createdByUserId: target.userId,
     title: title ?? null,
     metadata: target.metadata ?? {},
+    taskType: target.taskType ?? "memory",
   };
 }
 

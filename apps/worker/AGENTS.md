@@ -59,7 +59,7 @@ All mutations and status transitions must resolve within a **single database tra
 2. **Status Transition:** Flip the unit's newly extracted claims from `pending_review` to `active`. Link each applied update's replacement claim (`replacementTempId`) to the superseded claim with an `UPDATES` edge.
 3. **Evidence Citations:** Insert character offset ranges (`startOffset`, `endOffset`, `excerpt`) into the `evidence` table linking active claims to the chunk (`chunk_id`).
 4. **Knowledge Graph:** Insert relationship edges into `memory_relationships` with `ON CONFLICT DO NOTHING` (duplicate active edges are rejected by a partial unique index), upsert entities by `(workspace_id, normalized_name)`, and insert quintuplets (`context`, `reason`) into `entity_relationships`.
-5. **Progress:** Mark the unit's chunks `consolidated` (`markChunksConsolidated`) in the same transaction. The run then settles each ingestion's `dreaming_status` (`settleDreaming`).
+5. **Progress:** Mark the unit's `ingestion_chunks` slices `consolidated` (`markSpansConsolidated`) in the same transaction. The run then settles each ingestion's `dreaming_status` (`settleDreaming`).
 
 ---
 

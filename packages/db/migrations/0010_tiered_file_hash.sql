@@ -1,0 +1,3 @@
+DROP INDEX "ingestions_source_file_hash_idx";--> statement-breakpoint
+CREATE UNIQUE INDEX "ingestions_source_file_hash_untiered_idx" ON "ingestions" USING btree ("source_id","file_hash") WHERE "ingestions"."file_hash" IS NOT NULL AND "ingestions"."parsing_tier" IS NULL AND "ingestions"."status" <> 'failed';--> statement-breakpoint
+CREATE UNIQUE INDEX "ingestions_source_file_hash_tier_idx" ON "ingestions" USING btree ("source_id","file_hash","parsing_tier") WHERE "ingestions"."file_hash" IS NOT NULL AND "ingestions"."parsing_tier" IS NOT NULL AND "ingestions"."status" <> 'failed';
