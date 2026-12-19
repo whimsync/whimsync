@@ -36,6 +36,41 @@
       "when": 1797494371518,
       "tag": "0004_drop_claim_content_hash",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797612412828,
+      "tag": "0005_chunks_id_source_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797612413183,
+      "tag": "0006_ingestion_chunks",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797612413511,
+      "tag": "0007_backfill_ingestion_chunks",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797612413918,
+      "tag": "0008_source_scoped_chunks",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797646433995,
+      "tag": "0009_source_content_length",
+      "breakpoints": true
     }
   ]
 }

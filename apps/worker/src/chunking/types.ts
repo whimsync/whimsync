@@ -39,3 +39,38 @@ export type PositionedChunk = ChunkItem & {
   chunkEndOffset: number;
   offsetsApproximate: boolean;
 };
+
+/** The source's last chunk, which an append may grow. */
+export interface TailChunk {
+  id: string;
+  rawText: string;
+  headingPath: string | null;
+  status: "pending" | "processing" | "completed" | "failed";
+  chunkEndOffset: number;
+  offsetsApproximate: boolean;
+  /** Every text in it came from a format that may be merged into. */
+  coalescable: boolean;
+}
+
+export interface TailUpdate {
+  id: string;
+  rawText: string;
+  chunkEndOffset: number;
+  offsetsApproximate: boolean;
+  embedding: number[];
+  /** Where the appended slice starts within `rawText`. */
+  sliceStart: number;
+}
+
+/** `sources.content_length` and `content_hash`; null when not known. */
+export interface SourceContent {
+  length: number | null;
+  hash: string | null;
+}
+
+export interface AppendContext {
+  contentLength: number | null;
+  contentHash: string | null;
+  tail: TailChunk | null;
+  contributions: { rawText: string | null; storageKey: string | null }[];
+}

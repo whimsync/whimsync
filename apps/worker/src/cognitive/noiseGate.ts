@@ -15,7 +15,14 @@ import {
  */
 
 export interface DreamChunk {
+  /** Unique per entry; the consolidation consumer passes span IDs. */
   id: string;
+  /** The `chunks` row behind this text, when it differs from `id`. */
+  chunkId?: string;
+  /** Where `text` starts within that row's text. */
+  offset?: number;
+  /** Already-dreamed text just before this one, for coreference only. */
+  precedingText?: string | null;
   /** Position within the source; chunks are scored in this order. */
   index: number;
   text: string;

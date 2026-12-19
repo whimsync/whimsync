@@ -21,6 +21,7 @@ import {
   claimKindEnum,
   claimStatusEnum,
   memoryRelationEnum,
+  taskTypeEnum,
 } from "./enums";
 import { workspaces } from "./orgs";
 import { ingestions, sources } from "./sources";
@@ -32,7 +33,10 @@ import { ingestions, sources } from "./sources";
 /** Embedding dimensions for Gemini embedding models. */
 export const EMBEDDING_DIMENSIONS = 768;
 
-/** Raw, immutable input text chunks of one ingestion run (formerly episodes). */
+/**
+ * Raw input text chunks of a source (formerly episodes), indexed for RAG.
+ * `ingestion_chunks` records which ingestion contributed which slice.
+ */
 export const chunks = pgTable(
   "chunks",
   {
@@ -40,7 +44,6 @@ export const chunks = pgTable(
     orgId: uuid("org_id").notNull(),
     workspaceId: uuid("workspace_id").notNull(),
     sourceId: uuid("source_id").notNull(),
-    ingestionId: uuid("ingestion_id").notNull(),
 
     chunkIndex: integer("chunk_index").notNull(),
     chunkStartOffset: integer("chunk_start_offset").notNull().default(0),
@@ -54,12 +57,6 @@ export const chunks = pgTable(
     errorMessage: text("error_message"),
     // Indexed at chunking time for semantic chunk recall
     embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
-    dreamStatus: chunkDreamStatusEnum("dream_status")
-      .notNull()
-      .default("pending"),
-    // Stage 4a noise-filter score (null: not scored or filter failed open)
-    dreamScore: real("dream_score"),
-
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -68,29 +65,18 @@ export const chunks = pgTable(
       .notNull(),
   },
   (table) => [
-    unique("chunks_ingestion_chunk_key").on(
-      table.ingestionId,
-      table.chunkIndex,
-    ),
+    unique("chunks_source_chunk_key").on(table.sourceId, table.chunkIndex),
+    // Target of ingestion_chunks' (chunk_id, source_id) composite FK
+    unique("chunks_id_source_key").on(table.id, table.sourceId),
     index("chunks_source_created_idx").on(table.sourceId, table.createdAt),
     index("chunks_scope_status_idx").on(
       table.orgId,
       table.workspaceId,
       table.status,
     ),
-    // Consolidation claims a source's pending chunks
-    index("chunks_source_dream_status_idx").on(
-      table.sourceId,
-      table.dreamStatus,
-    ),
     index("chunks_embedding_hnsw_idx")
       .using("hnsw", table.embedding.op("vector_cosine_ops"))
       .where(sql`${table.embedding} IS NOT NULL`),
-    foreignKey({
-      name: "fk_chunks_ingestion",
-      columns: [table.ingestionId, table.sourceId],
-      foreignColumns: [ingestions.id, ingestions.sourceId],
-    }).onDelete("cascade"),
     foreignKey({
       name: "fk_chunks_source",
       columns: [table.sourceId, table.workspaceId],
@@ -104,6 +90,62 @@ export const chunks = pgTable(
     check(
       "chunks_offsets_check",
       sql`${table.chunkIndex} >= 0 AND ${table.chunkStartOffset} >= 0 AND ${table.chunkEndOffset} >= ${table.chunkStartOffset}`,
+    ),
+  ],
+);
+
+/**
+ * The slice of a chunk that one ingestion contributed, with its Stage 4 state.
+ * A chunk can hold slices of several ingestions, of different task types.
+ */
+export const ingestionChunks = pgTable(
+  "ingestion_chunks",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    sourceId: uuid("source_id").notNull(),
+    ingestionId: uuid("ingestion_id").notNull(),
+    chunkId: uuid("chunk_id").notNull(),
+    // Half-open range [start, end) of `chunks.raw_text`, in JavaScript string
+    // indices. Unlike `chunks.chunk_start_offset`, not a document position.
+    chunkStartOffset: integer("chunk_start_offset").notNull(),
+    chunkEndOffset: integer("chunk_end_offset").notNull(),
+    taskType: taskTypeEnum("task_type").notNull(),
+    dreamStatus: chunkDreamStatusEnum("dream_status").notNull(),
+    // Stage 4a noise-filter score (null: not scored or filter failed open)
+    dreamScore: real("dream_score"),
+    // When the slice last became `pending` (start of its max-wait window)
+    dreamPendingAt: timestamp("dream_pending_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    unique("ingestion_chunks_ingestion_chunk_key").on(
+      table.ingestionId,
+      table.chunkId,
+    ),
+    index("ingestion_chunks_chunk_idx").on(table.chunkId),
+    // Consolidation claims a source's pending slices
+    index("ingestion_chunks_source_dream_status_idx").on(
+      table.sourceId,
+      table.dreamStatus,
+    ),
+    foreignKey({
+      name: "fk_ingestion_chunks_ingestion",
+      columns: [table.ingestionId, table.sourceId],
+      foreignColumns: [ingestions.id, ingestions.sourceId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "fk_ingestion_chunks_chunk",
+      columns: [table.chunkId, table.sourceId],
+      foreignColumns: [chunks.id, chunks.sourceId],
+    }).onDelete("cascade"),
+    check(
+      "ingestion_chunks_offsets_check",
+      sql`${table.chunkStartOffset} >= 0 AND ${table.chunkEndOffset} >= ${table.chunkStartOffset}`,
     ),
   ],
 );
