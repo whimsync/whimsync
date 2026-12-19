@@ -243,7 +243,8 @@ export interface CognitiveExtractionPayload {
   workspaceId: string;
   sourceId: string;
   // Chunks of this unit, marked `consolidated` in the commit transaction
-  chunkIds: string[];
+  // `ingestion_chunks` rows the unit consumes, marked consolidated on commit
+  spanIds: string[];
   // Source-level metadata merged onto every claim written for this unit
   sourceMetadata: Record<string, unknown>;
   candidateClaims: CandidateClaim[];

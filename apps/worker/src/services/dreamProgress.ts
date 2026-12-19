@@ -15,17 +15,24 @@ export type Executor =
   | Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
- * Stage 4 bookkeeping. `chunks.dream_status` moves
+ * Stage 4 bookkeeping. `ingestion_chunks.dream_status` moves
  * pending -> queued -> filtered | consolidated (| failed), and each
- * ingestion's `dreaming_status` is derived from its chunks by
+ * ingestion's `dreaming_status` is derived from its slices by
  * `settleDreaming`. Indexing readiness (`ingestions.status`) is never touched.
  */
 
-export interface ClaimedChunk {
+/** One claimed `ingestion_chunks` slice. */
+export interface ClaimedSpan {
   id: string;
+  chunkId: string;
   ingestionId: string;
   chunkIndex: number;
-  rawText: string;
+  /** Where `text` starts within `chunks.raw_text`. */
+  startOffset: number;
+  text: string;
+  /** Already-dreamed `memory` text before the slice in the same chunk. */
+  precedingText: string | null;
+  /** The chunk's embedding, or null when the slice is only part of it. */
   embedding: number[] | null;
 }
 
@@ -42,22 +49,26 @@ export async function getPendingDreamStats(
 ): Promise<PendingDreamStats> {
   const [row] = await db
     .select({
-      count: sql<number>`count(*)::int`,
+      count: sql<number>`count(DISTINCT ${schema.ingestionChunks.chunkId})::int`,
       oldestPendingAt: sql<
         Date | string | null
-      >`MIN(${schema.chunks.createdAt})`,
+      >`MIN(COALESCE(${schema.ingestionChunks.dreamPendingAt}, ${schema.ingestionChunks.createdAt}))`,
       hasInstant: sql<boolean>`COALESCE(BOOL_OR(${schema.ingestions.dreaming} = 'instant'), false)`,
     })
-    .from(schema.chunks)
+    .from(schema.ingestionChunks)
+    .innerJoin(
+      schema.chunks,
+      eq(schema.chunks.id, schema.ingestionChunks.chunkId),
+    )
     .innerJoin(
       schema.ingestions,
-      eq(schema.ingestions.id, schema.chunks.ingestionId),
+      eq(schema.ingestions.id, schema.ingestionChunks.ingestionId),
     )
     .where(
       and(
         eq(schema.chunks.workspaceId, workspaceId),
-        eq(schema.chunks.sourceId, sourceId),
-        eq(schema.chunks.dreamStatus, "pending"),
+        eq(schema.ingestionChunks.sourceId, sourceId),
+        eq(schema.ingestionChunks.dreamStatus, "pending"),
       ),
     );
   return {
@@ -89,49 +100,69 @@ export async function markDreamingQueued(ingestionId: string): Promise<void> {
     );
 }
 
+const spans = schema.ingestionChunks;
+
 /**
- * Atomically claims every pending chunk of the source (pending -> queued) and
- * returns them in source order (ingestion creation, then chunk index). Chunks
- * arriving while this run consolidates stay pending for the next run.
+ * Atomically claims every pending slice of the source (pending -> queued) and
+ * returns them in source order (chunk index, then offset). Slices arriving
+ * while this run consolidates stay pending for the next run.
  */
-export async function claimPendingChunks(
+export async function claimPendingSpans(
   workspaceId: string,
   sourceId: string,
-): Promise<ClaimedChunk[]> {
+): Promise<ClaimedSpan[]> {
   return db.transaction(async (tx) => {
     const claimed = await tx
-      .update(schema.chunks)
+      .update(spans)
       .set({ dreamStatus: "queued", updatedAt: new Date() })
       .where(
         and(
-          eq(schema.chunks.workspaceId, workspaceId),
-          eq(schema.chunks.sourceId, sourceId),
-          eq(schema.chunks.dreamStatus, "pending"),
+          eq(spans.sourceId, sourceId),
+          eq(spans.dreamStatus, "pending"),
+          sql`EXISTS (SELECT 1 FROM ${schema.chunks} WHERE ${schema.chunks.id} = ${spans.chunkId} AND ${schema.chunks.workspaceId} = ${workspaceId})`,
         ),
       )
-      .returning({ id: schema.chunks.id });
+      .returning({ id: spans.id });
     if (claimed.length === 0) return [];
 
     const rows = await tx
       .select({
-        id: schema.chunks.id,
-        ingestionId: schema.chunks.ingestionId,
+        id: spans.id,
+        chunkId: spans.chunkId,
+        ingestionId: spans.ingestionId,
         chunkIndex: schema.chunks.chunkIndex,
+        startOffset: spans.chunkStartOffset,
+        endOffset: spans.chunkEndOffset,
         rawText: schema.chunks.rawText,
         embedding: schema.chunks.embedding,
       })
-      .from(schema.chunks)
-      .innerJoin(
-        schema.ingestions,
-        eq(schema.ingestions.id, schema.chunks.ingestionId),
-      )
+      .from(spans)
+      .innerJoin(schema.chunks, eq(schema.chunks.id, spans.chunkId))
       .where(
         inArray(
-          schema.chunks.id,
+          spans.id,
           claimed.map((c) => c.id),
         ),
       )
-      .orderBy(asc(schema.ingestions.createdAt), asc(schema.chunks.chunkIndex));
+      .orderBy(asc(schema.chunks.chunkIndex), asc(spans.chunkStartOffset));
+
+    // `only_rag` slices are never `consolidated` or `filtered`; the task type
+    // check keeps them out of the context even if that changes
+    const dreamed = await tx
+      .select({
+        chunkId: spans.chunkId,
+        startOffset: spans.chunkStartOffset,
+        endOffset: spans.chunkEndOffset,
+      })
+      .from(spans)
+      .where(
+        and(
+          inArray(spans.chunkId, [...new Set(rows.map((r) => r.chunkId))]),
+          eq(spans.taskType, "memory"),
+          inArray(spans.dreamStatus, ["consolidated", "filtered"]),
+        ),
+      )
+      .orderBy(asc(spans.chunkStartOffset));
 
     await tx
       .update(schema.ingestions)
@@ -141,11 +172,28 @@ export async function claimPendingChunks(
           ...new Set(rows.map((r) => r.ingestionId)),
         ]),
       );
-    return rows;
+
+    return rows.map(({ rawText, endOffset, embedding, ...row }) => {
+      const preceding = dreamed
+        .filter(
+          (p) => p.chunkId === row.chunkId && p.endOffset <= row.startOffset,
+        )
+        .map((p) => rawText.slice(p.startOffset, p.endOffset));
+      const text = rawText.slice(row.startOffset, endOffset);
+      return {
+        ...row,
+        text,
+        precedingText: preceding.length ? preceding.join("\n") : null,
+        embedding: text.length === rawText.length ? embedding : null,
+      };
+    });
   });
 }
 
-/** Records filter scores; dropped chunks become `filtered`. */
+/**
+ * Records filter scores; dropped slices become `filtered`. The pipeline's
+ * chunk IDs are span IDs here.
+ */
 export async function recordFilterDecisions(
   decisions: FilterDecision[],
 ): Promise<void> {
@@ -153,61 +201,46 @@ export async function recordFilterDecisions(
   await db.transaction(async (tx) => {
     for (const d of decisions) {
       await tx
-        .update(schema.chunks)
+        .update(spans)
         .set({
           dreamScore: d.score,
           ...(d.kept ? {} : { dreamStatus: "filtered" as const }),
           updatedAt: new Date(),
         })
-        .where(
-          and(
-            eq(schema.chunks.id, d.chunkId),
-            eq(schema.chunks.dreamStatus, "queued"),
-          ),
-        );
+        .where(and(eq(spans.id, d.chunkId), eq(spans.dreamStatus, "queued")));
     }
   });
 }
 
-/** Marks a unit's chunks consolidated; call inside the commit transaction. */
-export async function markChunksConsolidated(
+/** Marks a unit's slices consolidated; call inside the commit transaction. */
+export async function markSpansConsolidated(
   executor: Executor,
-  chunkIds: string[],
+  spanIds: string[],
 ): Promise<void> {
-  if (chunkIds.length === 0) return;
+  if (spanIds.length === 0) return;
   await executor
-    .update(schema.chunks)
+    .update(spans)
     .set({ dreamStatus: "consolidated", updatedAt: new Date() })
-    .where(
-      and(
-        inArray(schema.chunks.id, chunkIds),
-        eq(schema.chunks.dreamStatus, "queued"),
-      ),
-    );
+    .where(and(inArray(spans.id, spanIds), eq(spans.dreamStatus, "queued")));
 }
 
 /**
- * Releases chunks a failed run still holds: back to `pending` for a retry,
+ * Releases slices a failed run still holds: back to `pending` for a retry,
  * or `failed` on the job's final attempt.
  */
-export async function releaseQueuedChunks(
-  chunkIds: string[],
+export async function releaseQueuedSpans(
+  spanIds: string[],
   outcome: "pending" | "failed",
 ): Promise<void> {
-  if (chunkIds.length === 0) return;
+  if (spanIds.length === 0) return;
   await db
-    .update(schema.chunks)
+    .update(spans)
     .set({ dreamStatus: outcome, updatedAt: new Date() })
-    .where(
-      and(
-        inArray(schema.chunks.id, chunkIds),
-        eq(schema.chunks.dreamStatus, "queued"),
-      ),
-    );
+    .where(and(inArray(spans.id, spanIds), eq(spans.dreamStatus, "queued")));
 }
 
 /**
- * Derives each ingestion's `dreaming_status` from its chunks: queued ->
+ * Derives each ingestion's `dreaming_status` from its slices: queued ->
  * dreaming, pending -> pending, any failed -> failed, else completed.
  * Skipped (`only_rag`) ingestions are left alone.
  */
@@ -216,9 +249,8 @@ export async function settleDreaming(
   ingestionIds: string[],
 ): Promise<void> {
   if (ingestionIds.length === 0) return;
-  const c = schema.chunks;
   const has = (status: string) =>
-    sql`EXISTS (SELECT 1 FROM ${c} WHERE ${c.ingestionId} = ${schema.ingestions.id} AND ${c.dreamStatus} = ${status}::chunk_dream_status)`;
+    sql`EXISTS (SELECT 1 FROM ${spans} WHERE ${spans.ingestionId} = ${schema.ingestions.id} AND ${spans.dreamStatus} = ${status}::chunk_dream_status)`;
   await executor
     .update(schema.ingestions)
     .set({

@@ -1,5 +1,5 @@
 import type { IngestionJobScope } from "@whimsync/core";
-import { asc, db, eq, schema } from "@whimsync/db";
+import { asc, db, eq, lockNextChunkIndex, schema } from "@whimsync/db";
 import type { ChunkItem, InsertedChunkRecord } from "./types";
 
 /**
@@ -91,7 +91,11 @@ export class ChunkerRepository {
     return db
       .select({ id: schema.chunks.id, rawText: schema.chunks.rawText })
       .from(schema.chunks)
-      .where(eq(schema.chunks.ingestionId, ingestionId))
+      .innerJoin(
+        schema.ingestionChunks,
+        eq(schema.ingestionChunks.chunkId, schema.chunks.id),
+      )
+      .where(eq(schema.ingestionChunks.ingestionId, ingestionId))
       .orderBy(asc(schema.chunks.chunkIndex));
   }
 
@@ -129,9 +133,10 @@ export class ChunkerRepository {
 
   /**
    * One transaction that makes the ingestion searchable:
-   * 1. inserts the chunk records with their embeddings (unless `existing`,
-   *    the fast path, where the rows exist and only get embeddings),
-   * 2. marks chunks indexed (`status = completed`) with `dream_status`
+   * 1. appends the chunk records, with their embeddings, after the source's
+   *    last chunk, each with one `ingestion_chunks` slice (unless the fast
+   *    path already inserted both, which only get embeddings),
+   * 2. marks chunks indexed (`status = completed`) and their slices
    *    `pending` (memory) or `skipped` (only_rag),
    * 3. completes the ingestion (`status = completed`, all chunks processed)
    *    with `dreaming_status` `pending` or `skipped`, and stamps the source's
@@ -150,29 +155,47 @@ export class ChunkerRepository {
     const embeddings = new Map(records.map((r) => [r.id, r.embedding]));
 
     await db.transaction(async (tx) => {
-      if (insert) {
-        if (insert.length) {
-          await tx.insert(schema.chunks).values(
-            insert.map((r) => ({
-              ...r,
-              embedding: embeddings.get(r.id),
-              status: "completed" as const,
-              dreamStatus: dream,
-            })),
-          );
-        }
-      } else {
+      if (insert?.length) {
+        const base = await lockNextChunkIndex(tx, scope.sourceId);
+        await tx.insert(schema.chunks).values(
+          insert.map(({ ingestionId: _, ...r }) => ({
+            ...r,
+            chunkIndex: base + r.chunkIndex,
+            embedding: embeddings.get(r.id),
+            status: "completed" as const,
+          })),
+        );
+        await tx.insert(schema.ingestionChunks).values(
+          insert.map((r) => ({
+            sourceId: scope.sourceId,
+            ingestionId: scope.ingestionId,
+            chunkId: r.id,
+            chunkStartOffset: 0,
+            chunkEndOffset: r.rawText.length,
+            taskType,
+            dreamStatus: dream,
+            dreamPendingAt: dream === "pending" ? now : null,
+          })),
+        );
+      } else if (!insert) {
         for (const record of records) {
           await tx
             .update(schema.chunks)
             .set({
               embedding: record.embedding,
               status: "completed",
-              dreamStatus: dream,
               updatedAt: now,
             })
             .where(eq(schema.chunks.id, record.id));
         }
+        await tx
+          .update(schema.ingestionChunks)
+          .set({
+            dreamStatus: dream,
+            dreamPendingAt: dream === "pending" ? now : null,
+            updatedAt: now,
+          })
+          .where(eq(schema.ingestionChunks.ingestionId, scope.ingestionId));
       }
       await tx
         .update(schema.ingestions)

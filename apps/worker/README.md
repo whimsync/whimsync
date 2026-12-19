@@ -34,7 +34,7 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
 - **Payload:** `ConsolidationJobData` (`orgId`, `workspaceId`, `sourceId`, `mode`, optional `ingestionId`)
 - **Config:** `resolveDreamingConfig(process.env)` (`DREAM_*` env vars, see `.env.example`); whimsync-evals drives the same pipeline with per-run overrides.
 - **Workflow** (`cognitive/dreamRun.ts` around the pure `runDreamPipeline`):
-  1. Atomically claims every `pending` chunk of the source (`dream_status = queued`); chunks arriving meanwhile wait for the next run.
+  1. Atomically claims every `pending` chunk of the source (`ingestion_chunks.dream_status = queued`); chunks arriving meanwhile wait for the next run.
   2. Step 4a (`noiseGate.ts`): scores batches of chunks (`chunks[]` + `rubrics`) with TypeSafe Jev; chunks below the threshold become `filtered` (score kept in `dream_score`). Fails open.
   3. Step 4b (`contextPrep.ts`): groups kept chunks up to `maxGroupChunks` (`25`, without splitting on filtered gaps) and attaches a filtered predecessor as read-only context when `attachPrevChunk` is enabled.
   4. Step 4c (`claimPersistence.fetchCandidateClaims`): reuses unit chunk embeddings (mean-pooled + L2-normalized across multi-chunk units) for `pgvector` HNSW (`hnsw.iterative_scan = 'relaxed_order'`) fused via RRF with ParadeDB BM25 (`|||`) and optional latest source claims (`hybrid` | `hybrid_recent`), excluding non-active and expired (`forget_after`) claims.
