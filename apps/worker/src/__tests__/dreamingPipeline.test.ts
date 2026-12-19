@@ -234,6 +234,27 @@ describe("noise gate", () => {
 });
 
 describe("context prep", () => {
+  test("repeats no earlier text for two slices of one chunk", () => {
+    const slices: DreamChunk[] = [
+      "She started a new job.",
+      "She likes it.",
+    ].map((text, index) => ({
+      id: `span-${index}`,
+      chunkId: "chunk",
+      index,
+      text,
+      precedingText: "Maria moved to Lisbon.",
+    }));
+    const [unit] = buildExtractionUnits(
+      {
+        chunks: slices,
+        decisions: slices.map((s) => ({ chunkId: s.id, score: 1, kept: true })),
+      },
+      DEFAULT_DREAMING_CONFIG.context,
+    );
+    expect(unit?.prevContext?.text).toBe("Maria moved to Lisbon.");
+  });
+
   const decisions = [
     { chunkId: "a", score: 0.1, kept: false },
     { chunkId: "b", score: 0.2, kept: false },

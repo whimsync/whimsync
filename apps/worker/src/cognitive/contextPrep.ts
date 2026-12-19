@@ -31,9 +31,16 @@ export function buildExtractionUnits(
 
   // Text dreamed earlier in the same chunks, ahead of any filtered chunk
   const withPreceding = (): DreamChunk | null => {
-    const preceding = context.attachPrevChunk
-      ? current.flatMap((c) => c.precedingText ?? [])
-      : [];
+    // Slices of one chunk share that text: keep the longest per chunk, which
+    // contains the others
+    const perChunk = new Map<string, string>();
+    for (const { id, chunkId, precedingText } of current) {
+      const key = chunkId ?? id;
+      if ((precedingText?.length ?? 0) > (perChunk.get(key)?.length ?? 0)) {
+        perChunk.set(key, precedingText as string);
+      }
+    }
+    const preceding = context.attachPrevChunk ? [...perChunk.values()] : [];
     if (!preceding.length) return prevContext;
     const first = current[0] as DreamChunk;
     const texts = [...(prevContext ? [prevContext.text] : []), ...preceding];
