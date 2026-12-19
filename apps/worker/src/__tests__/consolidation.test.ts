@@ -16,7 +16,15 @@ import {
   type DreamingConfig,
   mergeDreamingConfig,
 } from "@whimsync/core";
-import { and, db, eq, inArray, schema, sql } from "@whimsync/db";
+import {
+  and,
+  db,
+  eq,
+  inArray,
+  lockNextChunkIndex,
+  schema,
+  sql,
+} from "@whimsync/db";
 import { runConsolidation } from "../cognitive/dreamRun";
 import { fetchCandidateClaims } from "../services/claimPersistence";
 import { computeScheduleDelayMs } from "../services/dreamScheduler";
@@ -107,6 +115,7 @@ async function seedPendingChunks(
         dreamingStatus: "queued",
       })
       .returning({ id: schema.ingestions.id });
+    const base = await lockNextChunkIndex(tx, scope.sourceId);
     const rows = await tx
       .insert(schema.chunks)
       .values(
@@ -114,23 +123,44 @@ async function seedPendingChunks(
           orgId: scope.orgId,
           workspaceId: scope.workspaceId,
           sourceId: scope.sourceId,
-          ingestionId: ingestion.id,
-          chunkIndex: i,
+          chunkIndex: base + i,
           chunkStartOffset: 0,
           chunkEndOffset: text.length,
           rawText: text,
           embedding: withEmbeddings ? Array(768).fill(0.4) : null,
           status: "completed" as const,
-          dreamStatus: "pending" as const,
         })),
       )
       .returning({ id: schema.chunks.id });
+    await tx.insert(schema.ingestionChunks).values(
+      rows.map((row, i) => ({
+        sourceId: scope.sourceId,
+        ingestionId: ingestion.id,
+        chunkId: row.id,
+        chunkStartOffset: 0,
+        chunkEndOffset: (texts[i] as string).length,
+        taskType: "memory" as const,
+        dreamStatus: "pending" as const,
+      })),
+    );
     return { ingestionId: ingestion.id, chunkIds: rows.map((r) => r.id) };
   });
 }
 
 async function chunkRows(ids: string[]) {
-  return db.select().from(schema.chunks).where(inArray(schema.chunks.id, ids));
+  return db
+    .select({
+      id: schema.chunks.id,
+      rawText: schema.chunks.rawText,
+      dreamStatus: schema.ingestionChunks.dreamStatus,
+      dreamScore: schema.ingestionChunks.dreamScore,
+    })
+    .from(schema.chunks)
+    .innerJoin(
+      schema.ingestionChunks,
+      eq(schema.ingestionChunks.chunkId, schema.chunks.id),
+    )
+    .where(inArray(schema.chunks.id, ids));
 }
 
 let scope: WorkerTestScope;

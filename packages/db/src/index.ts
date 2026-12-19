@@ -1,4 +1,5 @@
 export * from "drizzle-orm";
+export { lockNextChunkIndex } from "./chunkIndex";
 export * from "./client";
 export type {
   ClaimKind,

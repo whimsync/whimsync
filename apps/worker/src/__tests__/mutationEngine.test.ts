@@ -122,8 +122,8 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
 
     const [chunk] = await db
       .select()
-      .from(schema.chunks)
-      .where(eq(schema.chunks.id, job.chunkId));
+      .from(schema.ingestionChunks)
+      .where(eq(schema.ingestionChunks.chunkId, job.chunkId));
     expect(chunk.dreamStatus).toBe("consolidated");
   });
 
@@ -263,8 +263,8 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
 
     const [chunk] = await db
       .select()
-      .from(schema.chunks)
-      .where(eq(schema.chunks.id, job.chunkId));
+      .from(schema.ingestionChunks)
+      .where(eq(schema.ingestionChunks.chunkId, job.chunkId));
     expect(chunk.dreamStatus).toBe("consolidated");
   });
 

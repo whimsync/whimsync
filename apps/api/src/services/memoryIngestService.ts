@@ -6,7 +6,7 @@ import {
   type DocumentParsingJobData,
   type IngestionJobScope,
 } from "@whimsync/core";
-import { type Database, db, schema } from "@whimsync/db";
+import { type Database, db, lockNextChunkIndex, schema } from "@whimsync/db";
 import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
 import { FAST_PATH_CHAR_LIMIT } from "../config/constants";
 import { NotFoundError, ServiceUnavailableError } from "../lib/errors";
@@ -127,16 +127,26 @@ export class MemoryIngestService {
       const [chunk] = await tx
         .insert(schema.chunks)
         .values({
-          ...scope,
-          chunkIndex: 0,
+          orgId: scope.orgId,
+          workspaceId: scope.workspaceId,
+          sourceId: scope.sourceId,
+          chunkIndex: await lockNextChunkIndex(tx, source.id),
           chunkStartOffset: 0,
           chunkEndOffset: input.text.length,
           rawText: input.text,
-          // Not dreamable until the chunker has indexed it and set the task's
-          // dream status, so a running consolidation cannot claim it early
-          dreamStatus: "skipped",
         })
         .returning({ id: schema.chunks.id });
+      await tx.insert(schema.ingestionChunks).values({
+        sourceId: scope.sourceId,
+        ingestionId: scope.ingestionId,
+        chunkId: chunk.id,
+        chunkStartOffset: 0,
+        chunkEndOffset: input.text.length,
+        taskType: input.taskType ?? "memory",
+        // Not dreamable until the chunker has indexed it and set the task's
+        // dream status, so a running consolidation cannot claim it early
+        dreamStatus: "skipped",
+      });
 
       return { scope, chunkId: chunk.id, released };
     });
@@ -449,9 +459,9 @@ export class MemoryIngestService {
    * - `sourceId`: must exist in the workspace (404 otherwise).
    * - `customId`: reused when it exists, created otherwise.
    * - neither: a new source.
-   * `replace` deletes the source's previous ingestions (cascading to chunks
-   * and evidence) and claims (cascading to their edges), and resets the
-   * source's metadata and summary, before the new run.
+   * `replace` deletes the source's previous ingestions, chunks (cascading to
+   * evidence) and claims (cascading to their edges), and resets the source's
+   * metadata and summary, before the new run.
    *
    * `defaultTitle` (e.g. the uploaded file name) titles a new source and a
    * replaced one; appends only change the title when `title` is given.
@@ -512,6 +522,9 @@ export class MemoryIngestService {
       await tx
         .delete(schema.memoryClaims)
         .where(eq(schema.memoryClaims.sourceId, source.id));
+      await tx
+        .delete(schema.chunks)
+        .where(eq(schema.chunks.sourceId, source.id));
       const released = await tx
         .delete(schema.ingestions)
         .where(eq(schema.ingestions.sourceId, source.id))
@@ -529,6 +542,7 @@ export class MemoryIngestService {
           title: newTitle ?? source.title,
           summary: null,
           metadata: target.metadata ?? {},
+          taskType: target.taskType ?? "memory",
           updatedAt: new Date(),
         })
         .where(eq(schema.sources.id, source.id))
@@ -539,6 +553,7 @@ export class MemoryIngestService {
     const [updated] = await tx
       .update(schema.sources)
       .set({
+        taskType: target.taskType ?? "memory",
         ...(target.title ? { title: target.title } : {}),
         ...(target.metadata
           ? {
@@ -626,6 +641,7 @@ function newSourceValues(target: SourceTarget, title: string | undefined) {
     createdByUserId: target.userId,
     title: title ?? null,
     metadata: target.metadata ?? {},
+    taskType: target.taskType ?? "memory",
   };
 }
 

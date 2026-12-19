@@ -209,6 +209,8 @@ Table sources {
   title text
   summary text [note: 'Summarizes the whole source across appends']
   metadata jsonb [not null, default: `'{}'::jsonb`, note: 'Source-level metadata; merged onto extracted memory_claims.metadata']
+  task_type task_type [not null, default: 'memory', note: 'task_type of the latest ingestion']
+  content_hash text [note: 'SHA-256 of the normalized content, for append deduplication']
   last_ingested_at timestamptz [note: 'Last time an ingestion of this source finished indexing (debounce telemetry)']
 
   created_at timestamptz [not null, default: `now()`]
@@ -270,7 +272,7 @@ Table ingestions {
   completed_at timestamptz [note: 'Timestamp when ingestion reached completed or failed']
 
   Indexes {
-    (id, source_id) [unique, type: btree, name: 'ingestions_id_source_key', note: 'Guarantees chunks belong to the same source as their ingestion']
+    (id, source_id) [unique, type: btree, name: 'ingestions_id_source_key', note: 'Guarantees ingestion_chunks stays within one source']
     (source_id, created_at) [type: btree, name: 'ingestions_source_created_idx']
     (org_id, workspace_id, status, created_at) [type: btree, name: 'ingestions_scope_status_created_idx']
     (workspace_id, file_hash) [type: btree, name: 'ingestions_ws_file_hash_cache_idx', note: 'Non-unique lookup for S3/MinIO Stage 2 parse-cache reuse across sources']
@@ -291,12 +293,32 @@ Table ingestions {
 // 3. Memory Graph & Evidence (Redesigned)
 // ==========================================
 
+Table ingestion_chunks {
+  id uuid [pk, default: `gen_random_uuid()`]
+  source_id uuid [not null]
+  ingestion_id uuid [not null]
+  chunk_id uuid [not null]
+  chunk_start_offset integer [not null, note: 'Start within chunks.raw_text (JavaScript string index)']
+  chunk_end_offset integer [not null, note: 'Exclusive end within chunks.raw_text']
+  task_type task_type [not null]
+  dream_status chunk_dream_status [not null, note: 'Stage 4: pending -> queued -> filtered | consolidated (skipped for only_rag)']
+  dream_score real
+  dream_pending_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (ingestion_id, chunk_id) [unique, name: 'ingestion_chunks_ingestion_chunk_key']
+    chunk_id [name: 'ingestion_chunks_chunk_idx']
+    (source_id, dream_status) [name: 'ingestion_chunks_source_dream_status_idx']
+  }
+}
+
 Table chunks {
   id uuid [pk, not null, default: `gen_random_uuid()`]
   org_id uuid [not null]
   workspace_id uuid [not null]
   source_id uuid [not null]
-  ingestion_id uuid [not null, note: 'Always populated (including the CHUNK_SIZE (1200-char) fast-path)']
 
   chunk_index integer [not null]
   chunk_start_offset integer [not null, default: 0]
@@ -307,23 +329,21 @@ Table chunks {
   status chunk_status [not null, default: 'pending', note: 'completed once embedded and indexed (searchable)']
   error_message text
   embedding vector(768) [note: '768-dim chunk embedding written at chunking time']
-  dream_status chunk_dream_status [not null, default: 'pending', note: 'Stage 4: pending -> queued -> filtered | consolidated (skipped for only_rag)']
-  dream_score real [note: 'Stage 4a noise-filter score; null when not scored or the filter failed open']
 
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
 
   Indexes {
-    (ingestion_id, chunk_index) [unique, type: btree, name: 'chunks_ingestion_chunk_key']
+    (source_id, chunk_index) [unique, type: btree, name: 'chunks_source_chunk_key']
+    (id, source_id) [unique, type: btree, name: 'chunks_id_source_key', note: 'Target of the ingestion_chunks composite FK']
     (source_id, created_at) [type: btree, name: 'chunks_source_created_idx']
     (org_id, workspace_id, status) [type: btree, name: 'chunks_scope_status_idx']
-    (source_id, dream_status) [type: btree, name: 'chunks_source_dream_status_idx', note: 'Consolidation claims a source pending chunks']
     embedding [name: 'chunks_embedding_hnsw_idx', note: 'pgvector partial HNSW index: USING hnsw (embedding vector_cosine_ops) WHERE embedding IS NOT NULL']
     raw_text [name: 'chunks_bm25_idx', note: "ParadeDB pg_search BM25 index: USING bm25 (id, workspace_id, heading_path, raw_text) WITH (key_field = 'id')"]
   }
 
   Note: '''
-    Raw, immutable input text chunks (formerly episodes) per ingestion run with monotonic character offsets.
+    Raw, immutable input text chunks (formerly episodes) of a source; chunk_index is one sequence per source.
     Recommended CHECK constraint:
     - chunk_index >= 0 AND chunk_start_offset >= 0 AND chunk_end_offset >= chunk_start_offset
   '''
@@ -506,6 +526,7 @@ TableGroup "Sources & Ingestions" [color: #F59E0B] {
 
 TableGroup "Memory & Evidence" [color: #10B981] {
   chunks
+  ingestion_chunks
   memory_claims
   memory_relationships
   evidence
@@ -537,7 +558,8 @@ Ref fk_ingestion_workspace: ingestions.(workspace_id, org_id) > workspaces.(id, 
 Ref fk_ingestion_created_by: ingestions.created_by_user_id > users.id [delete: set null]
 
 // Memory & Evidence
-Ref fk_chunks_ingestion: chunks.(ingestion_id, source_id) > ingestions.(id, source_id) [delete: cascade]
+Ref fk_ingestion_chunks_ingestion: ingestion_chunks.(ingestion_id, source_id) > ingestions.(id, source_id) [delete: cascade]
+Ref fk_ingestion_chunks_chunk: ingestion_chunks.(chunk_id, source_id) > chunks.(id, source_id) [delete: cascade]
 Ref fk_chunks_source: chunks.(source_id, workspace_id) > sources.(id, workspace_id) [delete: cascade]
 Ref fk_chunks_workspace: chunks.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
 

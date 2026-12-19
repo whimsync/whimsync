@@ -162,7 +162,12 @@ describe("Memory Ingestion Routes (`POST /v1/memories`)", () => {
     expect(chunk.rawText).toBe(textContent);
     expect(chunk.orgId).toBe(personalOrgId);
     expect(chunk.sourceId).toBe(json.data.sourceId);
-    expect(chunk.ingestionId).toBe(json.data.ingestionId);
+    const [span] = await db
+      .select()
+      .from(schema.ingestionChunks)
+      .where(eq(schema.ingestionChunks.chunkId, json.data.chunkId));
+    expect(span.ingestionId).toBe(json.data.ingestionId);
+    expect(span.chunkEndOffset).toBe(textContent.length);
     expect(chunk.chunkEndOffset).toBe(textContent.length);
 
     const [ingestion] = await db
@@ -175,7 +180,7 @@ describe("Memory Ingestion Routes (`POST /v1/memories`)", () => {
     expect(ingestion.taskType).toBe("memory");
     expect(ingestion.dreaming).toBe("dynamic");
     // Not claimable by consolidation until the chunker indexes it
-    expect(chunk.dreamStatus).toBe("skipped");
+    expect(span.dreamStatus).toBe("skipped");
     expect(lastJob()).toMatchObject({
       ingestionId: json.data.ingestionId,
       sourceType: "inline_text",
@@ -251,6 +256,13 @@ describe("Memory Ingestion Routes (`POST /v1/memories`)", () => {
     ).json()) as Json;
 
     expect(second.data.sourceId).toBe(first.data.sourceId);
+
+    const appended = await db
+      .select({ chunkIndex: schema.chunks.chunkIndex })
+      .from(schema.chunks)
+      .where(eq(schema.chunks.sourceId, first.data.sourceId))
+      .orderBy(asc(schema.chunks.chunkIndex));
+    expect(appended.map((c) => c.chunkIndex)).toEqual([0, 1]);
 
     const runs = await db
       .select()

@@ -1,5 +1,12 @@
 import crypto from "node:crypto";
-import { db, eq, inArray, like, schema } from "@whimsync/db";
+import {
+  db,
+  eq,
+  inArray,
+  like,
+  lockNextChunkIndex,
+  schema,
+} from "@whimsync/db";
 
 /** IDs of a seeded user, org, default workspace and source. */
 export interface WorkerTestScope {
@@ -100,15 +107,22 @@ export async function seedChunk(
         orgId: scope.orgId,
         workspaceId: scope.workspaceId,
         sourceId: scope.sourceId,
-        ingestionId: ingestion.id,
-        chunkIndex: 0,
+        chunkIndex: await lockNextChunkIndex(tx, scope.sourceId),
         chunkStartOffset: 0,
         chunkEndOffset: text.length,
         rawText: text,
         status: "completed",
-        dreamStatus,
       })
       .returning({ id: schema.chunks.id });
+    await tx.insert(schema.ingestionChunks).values({
+      sourceId: scope.sourceId,
+      ingestionId: ingestion.id,
+      chunkId: chunk.id,
+      chunkStartOffset: 0,
+      chunkEndOffset: text.length,
+      taskType: "memory",
+      dreamStatus,
+    });
 
     return {
       orgId: scope.orgId,
