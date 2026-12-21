@@ -107,8 +107,8 @@ const spans = schema.ingestionChunks;
  * returns them in ingestion order (ingestion creation, then chunk index, then
  * offset): a fast-path ingestion can take lower source-wide chunk indexes than
  * an earlier file still being parsed, so chunk index alone does not preserve
- * chronology. Slices arriving
- * while this run consolidates stay pending for the next run.
+ * chronology. Slices arriving while this run consolidates stay pending for
+ * the next run.
  */
 export async function claimPendingSpans(
   workspaceId: string,
