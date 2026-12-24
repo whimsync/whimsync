@@ -22,11 +22,16 @@ import {
 } from "../cognitive/noiseGate";
 import {
   bm25QueryText,
+  bm25QueryTextFromChunks,
   bm25Rank,
   meanPoolNormalized,
   reciprocalRankFusion,
   retrievalSignals,
 } from "../cognitive/retrieval";
+import {
+  dedupeEntityRelationships,
+  validateMutations,
+} from "../mutations/validateMutations";
 import {
   createJevClient,
   type JevRequest,
@@ -56,12 +61,12 @@ const SCORE_BY_TEXT: Record<string, number> = {
 };
 
 const fakeJev = async (req: JevRequest) => {
-  const state = req.state as { chunks: string[] };
+  const state = req.state as Record<string, unknown>;
   return {
     answers: Object.fromEntries(
       Object.keys(req.questions).map((k) => {
         const idx = Number(k.replace("chunk_", ""));
-        const text = state.chunks[idx] ?? "";
+        const text = String(state[`c${idx}`] ?? "");
         return [k, SCORE_BY_TEXT[text] ?? 0];
       }),
     ),
@@ -111,6 +116,7 @@ describe("dreaming config", () => {
       }),
     ).toThrow();
     expect(DEFAULT_DREAMING_CONFIG.consolidation.maxOutputTokens).toBe(32768);
+    expect(DEFAULT_DREAMING_CONFIG.filter.timeoutMs).toBe(15000);
   });
 });
 
@@ -123,16 +129,17 @@ describe("noise gate", () => {
 
     const payload = buildJevBatchPayload(batches[0] as DreamChunk[]);
     expect(payload.state).toEqual({
-      chunks: [chunks[0].text, chunks[1].text],
       rubrics: JEV_NOISE_RUBRICS,
+      c0: chunks[0].text,
+      c1: chunks[1].text,
     });
     expect(payload.questions).toEqual({
       chunk_0: {
         type: "noul",
         instructions: {
-          question: "`rubrics.question`",
-          focus: "`rubrics.focus`",
-          chunk: "`chunks[0]`",
+          rule: "`rubrics.question`",
+          target:
+            "`c0` ONLY (other c* keys are read-only context for pronouns)",
         },
         criteria: {
           true: "`rubrics.true`",
@@ -142,9 +149,9 @@ describe("noise gate", () => {
       chunk_1: {
         type: "noul",
         instructions: {
-          question: "`rubrics.question`",
-          focus: "`rubrics.focus`",
-          chunk: "`chunks[1]`",
+          rule: "`rubrics.question`",
+          target:
+            "`c1` ONLY (other c* keys are read-only context for pronouns)",
         },
         criteria: {
           true: "`rubrics.true`",
@@ -280,6 +287,29 @@ describe("context prep", () => {
     expect(unitText(single[0] as never)).toBe(`[chunk 2]\n${chunks[2].text}`);
   });
 
+  test("attaches the preceding chunk across unit boundaries even when kept", () => {
+    const allKept = chunks.map((c) => ({
+      chunkId: c.id,
+      score: 0.9,
+      kept: true,
+    }));
+    const units = buildExtractionUnits(
+      { chunks, decisions: allKept },
+      { attachPrevChunk: true, maxGroupChunks: 2 },
+    );
+    expect(units).toHaveLength(2);
+    expect(units[0]?.prevContext).toBeNull();
+    expect(units[0]?.chunks.map((c) => c.id)).toEqual(["a", "b"]);
+    expect(units[1]?.prevContext?.id).toBe("b");
+    expect(units[1]?.chunks.map((c) => c.id)).toEqual(["c", "d"]);
+
+    const disabled = buildExtractionUnits(
+      { chunks, decisions: allKept },
+      { attachPrevChunk: false, maxGroupChunks: 2 },
+    );
+    expect(disabled[1]?.prevContext).toBeNull();
+  });
+
   test("does not split on filtered chunks and batches up to maxGroupChunks", () => {
     const gapDecisions = [
       { chunkId: "a", score: 0.9, kept: true },
@@ -338,15 +368,29 @@ describe("retrieval", () => {
     });
   });
 
-  test("bm25QueryText sanitizes, filters stopwords, and bounds terms", () => {
+  test("bm25QueryText sanitizes, filters stopwords, preserves negation/digits, and bounds terms", () => {
     expect(bm25QueryText("--- !!! ??? ()")).toBe("");
     expect(
-      bm25QueryText("The billing ledger uses Postgres and the team uses ACID."),
-    ).toBe("billing ledger uses postgres team acid");
+      bm25QueryText(
+        "The billing ledger uses Postgres and is not using 4 shards.",
+      ),
+    ).toBe("billing ledger uses postgres is not using 4 shards");
     const manyTerms = Array.from({ length: 200 }, (_, i) => `term_${i}`).join(
       " ",
     );
     expect(bm25QueryText(manyTerms, 50).split(" ")).toHaveLength(50);
+
+    const balanced = bm25QueryTextFromChunks(
+      [
+        Array.from({ length: 100 }, (_, i) => `head_${i}`).join(" "),
+        "gym schedule updated",
+      ],
+      20,
+    ).split(" ");
+    expect(balanced).toHaveLength(20);
+    expect(balanced).toContain("gym");
+    expect(balanced).toContain("schedule");
+    expect(balanced).toContain("head_0");
   });
 
   test("meanPoolNormalized averages and normalizes non-null embeddings", () => {
@@ -405,10 +449,156 @@ describe("evidence and jev client", () => {
     expect(nonVerbatim).toEqual({
       claimTempId: "t2",
       excerpt: "paraphrased excerpt",
-      chunkId: "c1",
+      chunkId: null,
       startOffset: null,
       endOffset: null,
     });
+
+    const [repaired] = resolveEvidence(
+      [
+        {
+          tempId: "t3",
+          content: "Team agreed.",
+          kind: "decision",
+          confidence: 0.9,
+          categories: [],
+          occurredAt: null,
+          forgetAfter: null,
+          evidence: [{ chunkIndex: 0, excerpt: "Decision: Agreed" }],
+        },
+      ],
+      dupChunks,
+    );
+    expect(repaired).toEqual({
+      claimTempId: "t3",
+      excerpt: "Decision: Agreed",
+      chunkId: "c1",
+      startOffset: 0,
+      endOffset: "Decision: Agreed".length,
+    });
+
+    const [ambiguous] = resolveEvidence(
+      [
+        {
+          tempId: "t4",
+          content: "Team agreed.",
+          kind: "decision",
+          confidence: 0.9,
+          categories: [],
+          occurredAt: null,
+          forgetAfter: null,
+          evidence: [
+            { chunkIndex: 99, excerpt: "Agreed to revisit next week." },
+          ],
+        },
+      ],
+      dupChunks,
+    );
+    expect(ambiguous).toEqual({
+      claimTempId: "t4",
+      excerpt: "Agreed to revisit next week.",
+      chunkId: null,
+      startOffset: null,
+      endOffset: null,
+    });
+  });
+
+  test("validateMutations rejects out-of-candidate, missing-replacement, delete-with-replacement, and duplicate targets", () => {
+    const { valid, rejected } = validateMutations(
+      [
+        {
+          targetClaimId: "cand-1",
+          action: "update",
+          replacementTempId: "c1",
+          reason: "valid update",
+        },
+        {
+          targetClaimId: "cand-2",
+          action: "update",
+          replacementTempId: null,
+          reason: "missing replacement",
+        },
+        {
+          targetClaimId: "cand-3",
+          action: "delete",
+          replacementTempId: "c1",
+          reason: "delete with replacement",
+        },
+        {
+          targetClaimId: "unknown",
+          action: "delete",
+          replacementTempId: null,
+          reason: "not a candidate",
+        },
+        {
+          targetClaimId: "cand-dup",
+          action: "update",
+          replacementTempId: "c1",
+          reason: "dup 1",
+        },
+        {
+          targetClaimId: "cand-dup",
+          action: "delete",
+          replacementTempId: null,
+          reason: "dup 2",
+        },
+        {
+          targetClaimId: "cand-4",
+          action: "update",
+          replacementTempId: "dup-temp",
+          reason: "ambiguous tempId",
+        },
+      ],
+      new Set(["cand-1", "cand-2", "cand-3", "cand-4", "cand-dup"]),
+      new Set(["c1", "dup-temp"]),
+      new Set(["dup-temp"]),
+    );
+    expect(valid.map((m) => m.targetClaimId)).toEqual(["cand-1"]);
+    expect(rejected).toHaveLength(6);
+  });
+
+  test("dedupeEntityRelationships removes incomplete and duplicate triples", () => {
+    const deduped = dedupeEntityRelationships([
+      {
+        subject: " User ",
+        predicate: "sees_therapist",
+        object: "Dr.  Smith",
+        context: "health",
+        reason: "r1",
+        sourceTempId: "c1",
+      },
+      {
+        subject: "user",
+        predicate: "SEES_THERAPIST",
+        object: "dr. smith",
+        context: "health",
+        reason: "dup",
+        sourceTempId: "c2",
+      },
+      {
+        subject: "User",
+        predicate: "took_to",
+        object: "   ",
+        context: "family",
+        reason: "missing object",
+        sourceTempId: "c3",
+      },
+      {
+        subject: "User",
+        predicate: "uses",
+        object: "Postgres",
+        context: "work",
+        reason: "distinct",
+        sourceTempId: "c4",
+      },
+    ]);
+    expect(deduped).toHaveLength(2);
+    expect(deduped[0]).toMatchObject({
+      subject: "User",
+      predicate: "sees_therapist",
+      object: "Dr.  Smith",
+    });
+    expect(deduped[1]).toMatchObject({ object: "Postgres" });
   });
 
   test("shrunk schema rejects noop mutations and accepts replacementTempId", () => {

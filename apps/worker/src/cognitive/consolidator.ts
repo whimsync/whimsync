@@ -79,7 +79,11 @@ export interface DreamDeps extends NoiseGateDeps {
   concurrency?: number;
 }
 
-/** Locates each claim's cited excerpt inside its targeted chunk (with fallback scan). */
+/**
+ * Locates each claim's verbatim excerpt inside its declared chunk.
+ * If missing there, auto-repairs only when exactly one chunk in the unit holds
+ * an exact match; missing or ambiguous excerpts remain unresolved (`chunkId: null`).
+ */
 export function resolveEvidence(
   claims: CognitiveExtractionResult["claims"],
   chunks: DreamChunk[],
@@ -91,10 +95,23 @@ export function resolveEvidence(
     for (const ev of claim.evidence) {
       const find = (c: DreamChunk) =>
         ev.excerpt ? c.text.indexOf(ev.excerpt) : -1;
-      const chunk =
-        byIndex.get(ev.chunkIndex) ?? chunks.find((c) => find(c) !== -1);
-      const found = chunk ? find(chunk) : -1;
-      const start = found === -1 ? null : found + (chunk?.offset ?? 0);
+      const declared = byIndex.get(ev.chunkIndex);
+      const declaredFound = declared ? find(declared) : -1;
+
+      let chunk: DreamChunk | null = null;
+      let found = -1;
+      if (declared && declaredFound !== -1) {
+        chunk = declared;
+        found = declaredFound;
+      } else if (ev.excerpt) {
+        const matches = chunks.filter((c) => find(c) !== -1);
+        if (matches.length === 1) {
+          chunk = matches[0] as DreamChunk;
+          found = find(chunk);
+        }
+      }
+
+      const start = chunk && found !== -1 ? found + (chunk.offset ?? 0) : null;
       out.push({
         claimTempId: claim.tempId,
         excerpt: ev.excerpt,

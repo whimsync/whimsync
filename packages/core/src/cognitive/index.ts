@@ -45,7 +45,7 @@ export const ProposedClaimSchema = z.object({
   content: z
     .string()
     .describe(
-      "The concise, self-contained factual memory claim extracted from the episode.",
+      "The complete, self-contained memory claim extracted from the episode, including any stated rationale, cause, constraint, or explicitly replaced option (do not leave those details only in entityRelationships.reason).",
     ),
   kind: z
     .enum(CLAIM_KINDS)

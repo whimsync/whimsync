@@ -89,9 +89,11 @@ export async function vectorCandidateIds(params: {
 export async function bm25CandidateIds(params: {
   workspaceId: string;
   queryText: string;
+  /** Pre-balanced BM25 term string (skips first-N truncation). */
+  bm25Query?: string;
   limit: number;
 }): Promise<string[]> {
-  const query = bm25QueryText(params.queryText);
+  const query = params.bm25Query ?? bm25QueryText(params.queryText);
   if (!query) return [];
   const rows = await db
     .select({ id: schema.memoryClaims.id })
@@ -136,6 +138,8 @@ export async function fetchCandidateClaims(params: {
   workspaceId: string;
   sourceId: string;
   queryText: string;
+  /** Pre-balanced BM25 term string (e.g. round-robin across chunks). */
+  bm25Query?: string;
   /** Query embedding for vector similarity search. */
   queryEmbedding?: number[];
   retrieval: DreamingConfig["retrieval"];
@@ -161,6 +165,7 @@ export async function fetchCandidateClaims(params: {
       ? bm25CandidateIds({
           workspaceId: params.workspaceId,
           queryText: params.queryText,
+          bm25Query: params.bm25Query,
           limit: retrieval.topK,
         })
       : [],

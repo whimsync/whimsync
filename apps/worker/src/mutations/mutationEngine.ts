@@ -2,13 +2,25 @@ import type {
   CognitiveExtractionPayload,
   ProposedMutation,
 } from "@whimsync/core";
-import { and, asc, db, eq, inArray, schema, sql } from "@whimsync/db";
+import { and, asc, db, eq, inArray, isNull, schema, sql } from "@whimsync/db";
 import { markSpansConsolidated } from "../services/dreamProgress";
+import {
+  dedupeEntityRelationships,
+  entityTripleKey,
+  validateMutations,
+} from "./validateMutations";
+
+export {
+  dedupeEntityRelationships,
+  entityTripleKey,
+  type ValidatedMutations,
+  validateMutations,
+} from "./validateMutations";
 
 /**
  * Mutation Evaluation & Atomic Status Transition
  *
- * Executes a single atomic database transaction applying proposed mutations against candidate claims,
+ * Executes a single atomic database transaction applying validated mutations against candidate claims,
  * flipping `pending_review` claims to `active`, linking
  * `evidence`, `memory_relationships` (including `UPDATES` for update mutations),
  * `entity_relationships`, and marking the unit's chunks `consolidated`.
@@ -20,20 +32,53 @@ export async function evaluateAndApplyMutations(
 
   // Map linking `tempId` proposed by LLM to the actual Postgres UUID (`memory_claims.id`)
   const tempIdToUUID = new Map<string, string>();
+  const extractedTempIds = new Set<string>();
+  const duplicateTempIds = new Set<string>();
   for (const claim of payload.extractedClaims) {
+    if (extractedTempIds.has(claim.tempId)) {
+      duplicateTempIds.add(claim.tempId);
+      console.warn(
+        `[MutationEngine] Duplicate tempId '${claim.tempId}' in source ${payload.sourceId}.`,
+      );
+    }
+    extractedTempIds.add(claim.tempId);
     tempIdToUUID.set(claim.tempId, claim.id);
   }
 
   // Also pre-seed known candidate claims so edges between old and new resolve cleanly
+  const candidateIds = new Set<string>();
   for (const candidate of payload.candidateClaims) {
-    tempIdToUUID.set(candidate.id, candidate.id);
+    candidateIds.add(candidate.id);
+    if (
+      !duplicateTempIds.has(candidate.id) &&
+      !extractedTempIds.has(candidate.id)
+    ) {
+      tempIdToUUID.set(candidate.id, candidate.id);
+    }
   }
 
+  const { valid: validMutations, rejected } = validateMutations(
+    payload.mutations,
+    candidateIds,
+    extractedTempIds,
+    duplicateTempIds,
+  );
+  for (const { mutation, reason } of rejected) {
+    console.warn(
+      `[MutationEngine] Skipping invalid ${mutation.action} mutation on ${mutation.targetClaimId} (source ${payload.sourceId}): ${reason}`,
+    );
+  }
+
+  const claimById = new Map(
+    payload.extractedClaims.map((claim) => [claim.id, claim]),
+  );
+
   await db.transaction(async (tx) => {
+    const now = new Date();
     // Lock every claim this unit changes in ID order, as an append's metadata
     // sync does, so transactions sharing claims cannot deadlock
     const changedClaimIds = [
-      ...payload.mutations.map((m) => m.targetClaimId),
+      ...validMutations.map((m) => m.targetClaimId),
       ...payload.extractedClaims.map((c) => c.id),
     ];
     if (changedClaimIds.length > 0) {
@@ -50,12 +95,13 @@ export async function evaluateAndApplyMutations(
         .for("no key update");
     }
 
-    // 1. Supersede existing active candidate claims targeted by update/delete mutations
+    // 1. Supersede existing active candidate claims targeted by validated update/delete mutations
     const appliedUpdates: ProposedMutation[] = [];
-    for (const mutation of payload.mutations) {
+    const supersededIds: string[] = [];
+    for (const mutation of validMutations) {
       const [superseded] = await tx
         .update(schema.memoryClaims)
-        .set({ status: "superseded", updatedAt: new Date() })
+        .set({ status: "superseded", updatedAt: now })
         .where(
           and(
             eq(schema.memoryClaims.id, mutation.targetClaimId),
@@ -65,9 +111,29 @@ export async function evaluateAndApplyMutations(
         )
         .returning({ id: schema.memoryClaims.id });
 
-      if (mutation.action === "update" && superseded) {
-        appliedUpdates.push(mutation);
+      if (superseded) {
+        supersededIds.push(superseded.id);
+        if (mutation.action === "update") {
+          appliedUpdates.push(mutation);
+        }
       }
+    }
+
+    // Expire entity relationships whose supporting claim was just superseded
+    if (supersededIds.length > 0) {
+      await tx
+        .update(schema.entityRelationships)
+        .set({
+          txExpiredAt: now,
+          invalidAt: sql`COALESCE(${schema.entityRelationships.invalidAt}, ${now.toISOString()}::timestamptz)`,
+        })
+        .where(
+          and(
+            eq(schema.entityRelationships.workspaceId, payload.workspaceId),
+            inArray(schema.entityRelationships.sourceClaimId, supersededIds),
+            isNull(schema.entityRelationships.txExpiredAt),
+          ),
+        );
     }
 
     // 2. Activate the pending claims persisted for this unit.
@@ -159,18 +225,25 @@ export async function evaluateAndApplyMutations(
         .onConflictDoNothing();
     }
 
-    // 5. Upsert subject entities and insert quintuplets
-    for (const er of payload.entityRelationships) {
+    // 5. Upsert subject entities and insert deduplicated quintuplets grounded in their source claim
+    const uniqueEntityRels = dedupeEntityRelationships(
+      payload.entityRelationships,
+    );
+    const activeRelKeys = new Set<string>();
+    for (const er of uniqueEntityRels) {
       const sourceUUID = tempIdToUUID.get(er.sourceTempId);
       if (!sourceUUID) {
         continue;
       }
+      const sourceClaim = claimById.get(sourceUUID);
+      const validAt = sourceClaim?.occurredAt ?? now;
+      const confidence = sourceClaim?.confidence ?? 1.0;
 
       const [subject] = await tx
         .insert(schema.entities)
         .values({
           ...scope,
-          canonicalName: er.subject.trim(),
+          canonicalName: er.subject,
           normalizedName: schema.normalizeEntityName(er.subject),
         })
         .onConflictDoUpdate({
@@ -179,6 +252,36 @@ export async function evaluateAndApplyMutations(
         })
         .returning({ id: schema.entities.id });
 
+      const normalizedPredicate = er.predicate.toLowerCase();
+      const tripleKey = entityTripleKey(
+        er.subject,
+        normalizedPredicate,
+        er.object,
+      );
+      if (activeRelKeys.has(tripleKey)) continue;
+
+      // Skip duplicating an active relationship unless it represents a separately dated event
+      if (!sourceClaim?.occurredAt) {
+        const [existingRel] = await tx
+          .select({ id: schema.entityRelationships.id })
+          .from(schema.entityRelationships)
+          .where(
+            and(
+              eq(schema.entityRelationships.workspaceId, payload.workspaceId),
+              eq(schema.entityRelationships.subjectEntityId, subject.id),
+              sql`lower(${schema.entityRelationships.predicate}) = ${normalizedPredicate}`,
+              sql`lower(regexp_replace(trim(${schema.entityRelationships.objectLiteral}), '\\s+', ' ', 'g')) = ${er.object.replace(/\s+/g, " ").toLowerCase()}`,
+              isNull(schema.entityRelationships.txExpiredAt),
+            ),
+          )
+          .limit(1);
+        if (existingRel) {
+          activeRelKeys.add(tripleKey);
+          continue;
+        }
+      }
+
+      activeRelKeys.add(tripleKey);
       await tx.insert(schema.entityRelationships).values({
         ...scope,
         subjectEntityId: subject.id,
@@ -188,8 +291,8 @@ export async function evaluateAndApplyMutations(
         context: er.context,
         reason: er.reason,
         sourceClaimId: sourceUUID,
-        confidence: 1.0,
-        validAt: new Date(),
+        confidence,
+        validAt,
       });
     }
 
