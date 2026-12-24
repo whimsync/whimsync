@@ -171,6 +171,20 @@ function splitSectionProse(
   return spans;
 }
 
+/**
+ * The languages `code-chunk` has a grammar for. A fence in any other language
+ * (mermaid, bash, json, a plain-text diagram) is kept whole: the parser has no
+ * grammar to offer, so asking for one can only fail.
+ */
+const AST_LANGUAGES: ReadonlySet<string> = new Set([
+  "typescript",
+  "javascript",
+  "python",
+  "rust",
+  "go",
+  "java",
+]);
+
 /** Runs a code fence through code-chunk AST, wrapping each chunk in a fence. */
 async function fenceChunks(
   fence: FenceInfo,
@@ -178,6 +192,9 @@ async function fenceChunks(
   maxChunkSize: number,
 ): Promise<string[]> {
   const wrap = (code: string) => `\`\`\`${fence.lang}\n${code}\n\`\`\``;
+  if (!AST_LANGUAGES.has(fence.lang)) {
+    return [wrap(fence.code)];
+  }
   try {
     const chunks = await codeChunk(`snippet.${fence.lang}`, fence.code, {
       // biome-ignore lint/suspicious/noExplicitAny: code-chunk language union cast

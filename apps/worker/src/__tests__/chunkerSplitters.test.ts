@@ -317,6 +317,34 @@ Done!`;
     expect(hasCodeChunk).toBe(true);
   });
 
+  it("keeps a fence whose language code-chunk cannot parse whole, and logs no failure", async () => {
+    const md = `# Diagram
+
+\`\`\`mermaid
+graph TD;
+  A-->B;
+\`\`\`
+
+## After
+Text.`;
+    const logged: string[] = [];
+    const { log, warn } = console;
+    console.log = (...args: unknown[]) => {
+      logged.push(args.join(" "));
+    };
+    console.warn = (...args: unknown[]) => {
+      logged.push(args.join(" "));
+    };
+    try {
+      const chunks = await splitMarkdownContent(md, 600);
+      expect(chunks.some((c) => c.text.includes("graph TD"))).toBe(true);
+    } finally {
+      console.log = log;
+      console.warn = warn;
+    }
+    expect(logged.filter((line) => line.includes("AST failed"))).toEqual([]);
+  });
+
   it("should split CRLF (Windows \\r\\n) markdown documents into hierarchical sections", () => {
     const crlfMd =
       "# Project Chimera\r\n\r\nIntro text\r\n\r\n## 1. Background\r\n\r\nBackground details\r\n\r\n### 1.1 Scope\r\n\r\nScope details\r\n\r\n## 2. Roadmap\r\n\r\nRoadmap details";
