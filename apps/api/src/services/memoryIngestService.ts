@@ -7,7 +7,7 @@ import {
   type IngestionJobScope,
 } from "@whimsync/core";
 import { type Database, db, lockNextChunkIndex, schema } from "@whimsync/db";
-import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
 import { FAST_PATH_CHAR_LIMIT } from "../config/constants";
 import { NotFoundError, ServiceUnavailableError } from "../lib/errors";
 import { getExtension } from "../lib/fileValidation";
@@ -559,7 +559,8 @@ export class MemoryIngestService {
    * - neither: a new source.
    * `replace` deletes the source's previous ingestions, chunks (cascading to
    * evidence) and claims (cascading to their edges), and resets the source's
-   * metadata and summary, before the new run.
+   * metadata and summary, before the new run. An append's `metadata` is merged
+   * into the source's and copied to the claims it already has.
    *
    * A new or replaced source without a `title` is left untitled: the chunker
    * titles it from its first chunk. Appends only change the title when `title`
@@ -671,6 +672,9 @@ export class MemoryIngestService {
       })
       .where(eq(schema.sources.id, source.id))
       .returning();
+    if (target.metadata) {
+      await syncClaimMetadata(tx, updated);
+    }
 
     return { source: updated, operation: "append", released: [] };
   }
@@ -755,6 +759,35 @@ export class MemoryIngestService {
     const [row] = await (options.lock ? query.for("key share") : query);
     return row;
   }
+}
+
+/**
+ * Copies the source's metadata to its claims, which hold it for join-free
+ * retrieval filtering. Call after updating the source in the same transaction:
+ * that lock keeps the worker from adding claims with the old metadata
+ * (`persistPendingClaims`). Claims are locked in ID order, as the mutation
+ * engine does, so the two cannot deadlock.
+ */
+async function syncClaimMetadata(
+  tx: Transaction,
+  source: Source,
+): Promise<void> {
+  const { memoryClaims } = schema;
+  const metadata = sql`${JSON.stringify(source.metadata)}::jsonb`;
+  const outdated = and(
+    eq(memoryClaims.sourceId, source.id),
+    sql`${memoryClaims.metadata} IS DISTINCT FROM ${metadata}`,
+  );
+  await tx
+    .select({ id: memoryClaims.id })
+    .from(memoryClaims)
+    .where(outdated)
+    .orderBy(asc(memoryClaims.id))
+    .for("no key update");
+  await tx
+    .update(memoryClaims)
+    .set({ metadata: source.metadata, updatedAt: new Date() })
+    .where(outdated);
 }
 
 function newSourceValues(target: SourceTarget) {

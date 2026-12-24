@@ -247,6 +247,42 @@ describe("Consolidation run (`runConsolidation`)", () => {
     expect((await getIngestion(ingestionId)).dreamingStatus).toBe("completed");
   });
 
+  test("claims get the source's current metadata, not the run's starting snapshot", async () => {
+    const synced = await seedWorkerScope({ team: "billing" });
+    try {
+      await seedPendingChunks(synced, [DECISION]);
+      await runConsolidation(
+        { ...synced, mode: "instant" },
+        {
+          finalAttempt: false,
+          config: CONFIG,
+          deps: {
+            jev: fakeJev,
+            extract: async () => {
+              // An append changes the metadata while the model is running
+              await db
+                .update(schema.sources)
+                .set({ metadata: { team: "ledger" } })
+                .where(eq(schema.sources.id, synced.sourceId));
+              return decisionResult();
+            },
+          },
+        },
+      );
+
+      const claims = await db
+        .select()
+        .from(schema.memoryClaims)
+        .where(eq(schema.memoryClaims.sourceId, synced.sourceId));
+      expect(claims.length).toBeGreaterThan(0);
+      for (const claim of claims) {
+        expect(claim.metadata).toEqual({ team: "ledger" });
+      }
+    } finally {
+      await cleanupWorkerScopes([synced]);
+    }
+  });
+
   test("a failed unit releases its chunks for retry, then fails them on the last attempt", async () => {
     const { ingestionId, chunkIds } = await seedPendingChunks(scope, [
       DECISION,

@@ -178,6 +178,67 @@ describe("memoryIngestService.ingestFiles", () => {
     expect(badRes.status).toBe(400);
   });
 
+  test("append metadata is merged into the source and copied to its existing claims only", async () => {
+    const metadata = { team: "core", draft: true };
+    const [first] = await ingest([textFile("a.md", "# A")], { metadata });
+    const [other] = await ingest([textFile("b.md", "# B")], { metadata });
+    await db.insert(schema.memoryClaims).values(
+      (
+        [
+          [first.sourceId, "active"],
+          [first.sourceId, "superseded"],
+          [first.sourceId, "pending_review"],
+          [other.sourceId, "active"],
+        ] as const
+      ).map(([sourceId, status]) => ({
+        orgId,
+        workspaceId,
+        sourceId,
+        content: `A ${status} claim.`,
+        kind: "fact" as const,
+        status,
+        metadata,
+      })),
+    );
+    const claimMetadata = async (sourceId: string) =>
+      (
+        await db
+          .select({ metadata: schema.memoryClaims.metadata })
+          .from(schema.memoryClaims)
+          .where(eq(schema.memoryClaims.sourceId, sourceId))
+      ).map((c) => c.metadata);
+
+    await ingest([textFile("a2.md", "# A2")], {
+      sourceId: first.sourceId,
+      metadata: { draft: false, stage: "review" },
+    });
+    const merged = { team: "core", draft: false, stage: "review" };
+    expect((await getSource(first.sourceId)).metadata).toEqual(merged);
+    expect(await claimMetadata(first.sourceId)).toEqual([
+      merged,
+      merged,
+      merged,
+    ]);
+    expect(await claimMetadata(other.sourceId)).toEqual([metadata]);
+
+    await ingest([textFile("a3.md", "# A3")], { sourceId: first.sourceId });
+    expect(await claimMetadata(first.sourceId)).toEqual([
+      merged,
+      merged,
+      merged,
+    ]);
+
+    await ingest([textFile("a4.md", "# A4")], {
+      sourceId: first.sourceId,
+      mode: "replace",
+      metadata: { team: "search" },
+    });
+    expect((await getSource(first.sourceId)).metadata).toEqual({
+      team: "search",
+    });
+    expect(await claimMetadata(first.sourceId)).toEqual([]);
+  });
+
   test("replace resets title, metadata and summary and releases old artifacts", async () => {
     const customId = `doc_${crypto.randomUUID()}`;
     const [first] = await ingest([textFile("v1.md", "# Version one")], {

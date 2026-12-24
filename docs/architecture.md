@@ -100,7 +100,7 @@ Every domain row (`sources`, `ingestions`, `chunks`, `memory_claims`, `memory_re
 Edges (`memory_relationships`, `entity_relationships`) and chunk/claim references use composite foreign keys that include `workspace_id`, so cross-workspace links are rejected by PostgreSQL. Authorship (`sources.created_by_user_id`, `ingestions.created_by_user_id`) is nullable with `ON DELETE SET NULL`, so deleting a user never deletes shared knowledge.
 
 ### Sources & Ingestions
-- A **source** has an immutable `id` and an optional per-workspace `custom_id` (e.g. `chat_session_1`, `customer:123`), a `title` (the opening words of its first chunk unless the caller gives one), a `summary` and source-level `metadata` that is copied onto every claim extracted from it.
+- A **source** has an immutable `id` and an optional per-workspace `custom_id` (e.g. `chat_session_1`, `customer:123`), a `title` (the opening words of its first chunk unless the caller gives one), a `summary` and source-level `metadata` that is copied onto every claim extracted from it. An `append` with `metadata` merges it into the source's and updates the source's existing claims to match.
 - Every API call creates one **ingestion** row: a `create`, `append` or `replace` run against a source. `replace` deletes the source's earlier ingestions and claims, resets its `metadata` and `summary`, and after commit deletes the old ingestions' storage objects that no remaining ingestion still references (the parse cache shares objects).
 
 ### Roles & Workspace Permissions

@@ -81,7 +81,6 @@ async function commitUnit(
     orgId: data.orgId,
     workspaceId: data.workspaceId,
     sourceId: data.sourceId,
-    sourceMetadata,
     claims: result.claims,
   });
   const first = outcome.unit.chunks[0];
@@ -111,12 +110,14 @@ async function commitUnit(
   } catch (err) {
     // The mutation transaction rolled back: drop this attempt's pending_review
     // rows so the retry, which re-extracts the unit, does not orphan them
-    await discardPendingClaims(extractedClaims.map((c) => c.id)).catch(
-      (cleanupErr) =>
-        console.error(
-          `[DreamRun] Could not discard pending claims of source ${data.sourceId}:`,
-          cleanupErr,
-        ),
+    await discardPendingClaims({
+      sourceId: data.sourceId,
+      claimIds: extractedClaims.map((c) => c.id),
+    }).catch((cleanupErr) =>
+      console.error(
+        `[DreamRun] Could not discard pending claims of source ${data.sourceId}:`,
+        cleanupErr,
+      ),
     );
     throw err;
   }

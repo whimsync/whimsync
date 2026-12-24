@@ -7,6 +7,7 @@ import type {
 } from "@whimsync/core";
 import {
   and,
+  asc,
   db,
   desc,
   eq,
@@ -192,13 +193,13 @@ export async function fetchCandidateClaims(params: {
 /**
  * Embeds the proposed claims in one batch call and writes them as
  * `pending_review` rows of the source, with inline embeddings and the
- * source's metadata.
+ * source's metadata. The metadata is read here, under a lock an append's
+ * metadata update waits for, because it may have changed since the run began.
  */
 export async function persistPendingClaims(params: {
   orgId: string;
   workspaceId: string;
   sourceId: string;
-  sourceMetadata: Record<string, unknown>;
   claims: CognitiveExtractionResult["claims"];
 }): Promise<ExtractedClaimWithEmbedding[]> {
   if (params.claims.length === 0) {
@@ -223,23 +224,31 @@ export async function persistPendingClaims(params: {
     }),
   );
 
-  await db.insert(schema.memoryClaims).values(
-    extractedClaims.map((claim) => ({
-      id: claim.id,
-      orgId: params.orgId,
-      workspaceId: params.workspaceId,
-      sourceId: params.sourceId,
-      content: claim.content,
-      kind: claim.kind,
-      status: "pending_review" as const,
-      confidence: claim.confidence,
-      categories: claim.categories,
-      metadata: params.sourceMetadata,
-      embedding: claim.embedding,
-      occurredAt: claim.occurredAt,
-      forgetAfter: claim.forgetAfter,
-    })),
-  );
+  await db.transaction(async (tx) => {
+    const [source] = await tx
+      .select({ metadata: schema.sources.metadata })
+      .from(schema.sources)
+      .where(eq(schema.sources.id, params.sourceId))
+      .for("share");
+    if (!source) throw new Error(`Source not found: ${params.sourceId}`);
+    await tx.insert(schema.memoryClaims).values(
+      extractedClaims.map((claim) => ({
+        id: claim.id,
+        orgId: params.orgId,
+        workspaceId: params.workspaceId,
+        sourceId: params.sourceId,
+        content: claim.content,
+        kind: claim.kind,
+        status: "pending_review" as const,
+        confidence: claim.confidence,
+        categories: claim.categories,
+        metadata: source.metadata,
+        embedding: claim.embedding,
+        occurredAt: claim.occurredAt,
+        forgetAfter: claim.forgetAfter,
+      })),
+    );
+  });
 
   return extractedClaims;
 }
@@ -248,15 +257,37 @@ export async function persistPendingClaims(params: {
  * Deletes claims written by `persistPendingClaims` that are still
  * `pending_review`, so a unit whose mutation commit failed leaves no rows
  * behind for its retry to duplicate. Claims already activated are kept.
+ *
+ * Runs in one transaction that participates in the claim-locking protocol:
+ * it takes the source's shared lock first, as `persistPendingClaims` and an
+ * append's metadata sync do, then prelocks the affected claim rows in
+ * ascending ID order, as the mutation engine does. Without the prelock, the
+ * `DELETE` below locks rows in heap or bitmap scan order, so it can lock
+ * claim B before A while an append's metadata sync locks A before B and the
+ * two transactions deadlock.
  */
-export async function discardPendingClaims(claimIds: string[]): Promise<void> {
+export async function discardPendingClaims(params: {
+  sourceId: string;
+  claimIds: string[];
+}): Promise<void> {
+  const { sourceId, claimIds } = params;
   if (claimIds.length === 0) return;
-  await db
-    .delete(schema.memoryClaims)
-    .where(
-      and(
-        inArray(schema.memoryClaims.id, claimIds),
-        eq(schema.memoryClaims.status, "pending_review"),
-      ),
-    );
+  const stillPending = and(
+    inArray(schema.memoryClaims.id, claimIds),
+    eq(schema.memoryClaims.status, "pending_review"),
+  );
+  await db.transaction(async (tx) => {
+    await tx
+      .select({ id: schema.sources.id })
+      .from(schema.sources)
+      .where(eq(schema.sources.id, sourceId))
+      .for("share");
+    await tx
+      .select({ id: schema.memoryClaims.id })
+      .from(schema.memoryClaims)
+      .where(stillPending)
+      .orderBy(asc(schema.memoryClaims.id))
+      .for("no key update");
+    await tx.delete(schema.memoryClaims).where(stillPending);
+  });
 }

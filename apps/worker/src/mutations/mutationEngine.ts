@@ -2,7 +2,7 @@ import type {
   CognitiveExtractionPayload,
   ProposedMutation,
 } from "@whimsync/core";
-import { and, db, eq, inArray, schema, sql } from "@whimsync/db";
+import { and, asc, db, eq, inArray, schema, sql } from "@whimsync/db";
 import { markSpansConsolidated } from "../services/dreamProgress";
 
 /**
@@ -30,6 +30,26 @@ export async function evaluateAndApplyMutations(
   }
 
   await db.transaction(async (tx) => {
+    // Lock every claim this unit changes in ID order, as an append's metadata
+    // sync does, so transactions sharing claims cannot deadlock
+    const changedClaimIds = [
+      ...payload.mutations.map((m) => m.targetClaimId),
+      ...payload.extractedClaims.map((c) => c.id),
+    ];
+    if (changedClaimIds.length > 0) {
+      await tx
+        .select({ id: schema.memoryClaims.id })
+        .from(schema.memoryClaims)
+        .where(
+          and(
+            eq(schema.memoryClaims.workspaceId, payload.workspaceId),
+            inArray(schema.memoryClaims.id, changedClaimIds),
+          ),
+        )
+        .orderBy(asc(schema.memoryClaims.id))
+        .for("no key update");
+    }
+
     // 1. Supersede existing active candidate claims targeted by update/delete mutations
     const appliedUpdates: ProposedMutation[] = [];
     for (const mutation of payload.mutations) {

@@ -41,7 +41,7 @@ All authenticated endpoints require an authenticated identity and an explicit or
   - `workspace` is a slug; omit it for the org's default workspace.
   - Every ingestion belongs to a **source**. Pass `sourceId` or `customId` (not both) to append to an existing source, e.g. one source per chat session (`customId: "chat_session_1"`); a new `customId` creates the source. With neither, a new source is created. `mode: "replace"` deletes the source's earlier ingestions and claims first.
   - `title` defaults to the opening words of the source's first chunk, set when it is indexed; appends keep the title unless one is given.
-  - `metadata` is merged into the source's metadata and copied onto its extracted claims.
+  - `metadata` is merged into the source's metadata and copied onto its claims, existing ones included (`replace` resets it instead).
   - Returns `202 Accepted` with `{ sourceId, ingestionId, chunkId?, status: "accepted" }`.
   - Returns `503 SERVICE_UNAVAILABLE` if the job queue is unreachable (the ingestion is marked `failed`), and `413 PAYLOAD_TOO_LARGE` for bodies over 1 MB.
 - `POST /v1/memories/upload`: Accepts `multipart/form-data` with one or more files in the `file` field.
