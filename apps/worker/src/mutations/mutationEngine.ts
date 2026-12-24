@@ -225,9 +225,15 @@ export async function evaluateAndApplyMutations(
         .onConflictDoNothing();
     }
 
-    // 5. Upsert subject entities and insert deduplicated quintuplets grounded in their source claim
+    // 5. Upsert subject entities and insert deduplicated quintuplets grounded in their source claim.
+    // Deduplicate per supporting claim and event timestamp so separately dated events
+    // and independent active claims survive superseding/deleting another claim.
+    const occurredAtByTempId = new Map(
+      payload.extractedClaims.map((claim) => [claim.tempId, claim.occurredAt]),
+    );
     const uniqueEntityRels = dedupeEntityRelationships(
       payload.entityRelationships,
+      { occurredAtByTempId, perSource: true },
     );
     const activeRelKeys = new Set<string>();
     for (const er of uniqueEntityRels) {
@@ -253,14 +259,16 @@ export async function evaluateAndApplyMutations(
         .returning({ id: schema.entities.id });
 
       const normalizedPredicate = er.predicate.toLowerCase();
-      const tripleKey = entityTripleKey(
+      const relKey = `${sourceUUID}|${entityTripleKey(
         er.subject,
         normalizedPredicate,
         er.object,
-      );
-      if (activeRelKeys.has(tripleKey)) continue;
+        sourceClaim?.occurredAt,
+      )}`;
+      if (activeRelKeys.has(relKey)) continue;
 
-      // Skip duplicating an active relationship unless it represents a separately dated event
+      // Skip duplicating an active relationship already backed by the same claim
+      // unless it represents a separately dated event.
       if (!sourceClaim?.occurredAt) {
         const [existingRel] = await tx
           .select({ id: schema.entityRelationships.id })
@@ -269,6 +277,7 @@ export async function evaluateAndApplyMutations(
             and(
               eq(schema.entityRelationships.workspaceId, payload.workspaceId),
               eq(schema.entityRelationships.subjectEntityId, subject.id),
+              eq(schema.entityRelationships.sourceClaimId, sourceUUID),
               sql`lower(${schema.entityRelationships.predicate}) = ${normalizedPredicate}`,
               sql`lower(regexp_replace(trim(${schema.entityRelationships.objectLiteral}), '\\s+', ' ', 'g')) = ${er.object.replace(/\s+/g, " ").toLowerCase()}`,
               isNull(schema.entityRelationships.txExpiredAt),
@@ -276,12 +285,12 @@ export async function evaluateAndApplyMutations(
           )
           .limit(1);
         if (existingRel) {
-          activeRelKeys.add(tripleKey);
+          activeRelKeys.add(relKey);
           continue;
         }
       }
 
-      activeRelKeys.add(tripleKey);
+      activeRelKeys.add(relKey);
       await tx.insert(schema.entityRelationships).values({
         ...scope,
         subjectEntityId: subject.id,

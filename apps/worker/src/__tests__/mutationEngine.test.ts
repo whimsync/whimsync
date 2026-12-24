@@ -7,7 +7,7 @@ mock.module("../services/embeddingService", () => ({
 }));
 
 import type { ClaimKind, CognitiveExtractionPayload } from "@whimsync/core";
-import { and, db, eq, schema } from "@whimsync/db";
+import { and, db, eq, inArray, schema } from "@whimsync/db";
 import { evaluateAndApplyMutations } from "../mutations/mutationEngine";
 import {
   cleanupWorkerScopes,
@@ -316,6 +316,133 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
     expect(quintuplets.length).toBe(2);
     expect(quintuplets[0].context).toBe("engineering");
     expect(quintuplets.every((q) => q.reason)).toBe(true);
+  });
+
+  test("retains separately dated events and independent claim support on entity_relationships", async () => {
+    const job = await seedChunk(
+      scope,
+      "Alice visited Paris in 2024 and again in 2025. Team uses Redis.",
+    );
+    const v2024Id = await insertClaim(
+      scope,
+      "Alice visited Paris in 2024.",
+      "pending_review",
+    );
+    const v2025Id = await insertClaim(
+      scope,
+      "Alice visited Paris in 2025.",
+      "pending_review",
+    );
+    const s1Id = await insertClaim(
+      scope,
+      "Team uses Redis for caching.",
+      "pending_review",
+    );
+
+    await evaluateAndApplyMutations(
+      buildPayload(job, {
+        extractedClaims: [
+          {
+            ...extracted(v2024Id, "v2024", "Alice visited Paris in 2024."),
+            occurredAt: new Date("2024-05-01T00:00:00Z"),
+          },
+          {
+            ...extracted(v2025Id, "v2025", "Alice visited Paris in 2025."),
+            occurredAt: new Date("2025-05-01T00:00:00Z"),
+          },
+          extracted(s1Id, "s1", "Team uses Redis for caching."),
+        ],
+        entityRelationships: [
+          {
+            subject: "Alice",
+            predicate: "visited",
+            object: "Paris",
+            context: "travel",
+            reason: "2024 visit",
+            sourceTempId: "v2024",
+          },
+          {
+            subject: "Alice",
+            predicate: "visited",
+            object: "Paris",
+            context: "travel",
+            reason: "2025 visit",
+            sourceTempId: "v2025",
+          },
+          {
+            subject: "Team",
+            predicate: "uses",
+            object: "Redis",
+            context: "infra",
+            reason: "Claim 1 support",
+            sourceTempId: "s1",
+          },
+        ],
+      }),
+    );
+
+    const visitRows = await db
+      .select({ validAt: schema.entityRelationships.validAt })
+      .from(schema.entityRelationships)
+      .where(
+        inArray(schema.entityRelationships.sourceClaimId, [v2024Id, v2025Id]),
+      );
+    expect(visitRows).toHaveLength(2);
+
+    // Second independent claim adds its own active edge; superseding s1 keeps s2 alive.
+    const job2 = await seedChunk(scope, "Team uses Redis for queues.");
+    const s2Id = await insertClaim(
+      scope,
+      "Team uses Redis for queues.",
+      "pending_review",
+    );
+    await evaluateAndApplyMutations(
+      buildPayload(job2, {
+        extractedClaims: [extracted(s2Id, "s2", "Team uses Redis for queues.")],
+        entityRelationships: [
+          {
+            subject: "Team",
+            predicate: "uses",
+            object: "Redis",
+            context: "infra",
+            reason: "Claim 2 support",
+            sourceTempId: "s2",
+          },
+        ],
+      }),
+    );
+
+    const job3 = await seedChunk(scope, "Team stopped caching in Redis.");
+    await evaluateAndApplyMutations(
+      buildPayload(job3, {
+        candidateClaims: [
+          { id: s1Id, content: "", kind: "fact", recordedAt: new Date() },
+        ],
+        mutations: [
+          {
+            targetClaimId: s1Id,
+            action: "delete",
+            replacementTempId: null,
+            reason: "Caching retired",
+          },
+        ],
+      }),
+    );
+
+    const redisRows = await db
+      .select({
+        sourceClaimId: schema.entityRelationships.sourceClaimId,
+        txExpiredAt: schema.entityRelationships.txExpiredAt,
+      })
+      .from(schema.entityRelationships)
+      .where(inArray(schema.entityRelationships.sourceClaimId, [s1Id, s2Id]));
+    expect(redisRows).toHaveLength(2);
+    expect(
+      redisRows.find((r) => r.sourceClaimId === s1Id)?.txExpiredAt,
+    ).toBeTruthy();
+    expect(
+      redisRows.find((r) => r.sourceClaimId === s2Id)?.txExpiredAt,
+    ).toBeNull();
   });
 
   test("rejects claim edges that span workspaces at the database level", async () => {

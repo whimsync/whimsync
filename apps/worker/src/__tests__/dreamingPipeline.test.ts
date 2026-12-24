@@ -599,6 +599,67 @@ describe("evidence and jev client", () => {
       object: "Dr.  Smith",
     });
     expect(deduped[1]).toMatchObject({ object: "Postgres" });
+
+    // Separately dated events in one unit survive when occurredAtByTempId is supplied.
+    const dated = dedupeEntityRelationships(
+      [
+        {
+          subject: "Alice",
+          predicate: "visited",
+          object: "Paris",
+          context: "travel",
+          reason: "2024 trip",
+          sourceTempId: "visit_2024",
+        },
+        {
+          subject: "Alice",
+          predicate: "visited",
+          object: "Paris",
+          context: "travel",
+          reason: "2025 trip",
+          sourceTempId: "visit_2025",
+        },
+      ],
+      {
+        occurredAtByTempId: new Map([
+          ["visit_2024", new Date("2024-06-01T00:00:00Z")],
+          ["visit_2025", new Date("2025-06-01T00:00:00Z")],
+        ]),
+      },
+    );
+    expect(dated).toHaveLength(2);
+
+    // Distinct supporting claims keep separate undated edges with perSource, while same-source dups collapse.
+    const perSource = dedupeEntityRelationships(
+      [
+        {
+          subject: "User",
+          predicate: "uses",
+          object: "Postgres",
+          context: "work",
+          reason: "claim 1",
+          sourceTempId: "c1",
+        },
+        {
+          subject: "user",
+          predicate: "USES",
+          object: "postgres",
+          context: "work",
+          reason: "same claim dup",
+          sourceTempId: "c1",
+        },
+        {
+          subject: "User",
+          predicate: "uses",
+          object: "Postgres",
+          context: "work",
+          reason: "claim 2",
+          sourceTempId: "c2",
+        },
+      ],
+      { perSource: true },
+    );
+    expect(perSource.map((r) => r.sourceTempId)).toEqual(["c1", "c2"]);
   });
 
   test("shrunk schema rejects noop mutations and accepts replacementTempId", () => {

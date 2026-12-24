@@ -16,16 +16,31 @@ export function entityTripleKey(
   subject: string,
   predicate: string,
   object: string,
+  occurredAt?: Date | string | null,
 ): string {
-  return `${normalizeTriplePart(subject)}|${normalizeTriplePart(predicate)}|${normalizeTriplePart(object)}`;
+  const base = `${normalizeTriplePart(subject)}|${normalizeTriplePart(predicate)}|${normalizeTriplePart(object)}`;
+  if (!occurredAt) return base;
+  const iso =
+    occurredAt instanceof Date ? occurredAt.toISOString() : occurredAt.trim();
+  return iso ? `${base}|${iso}` : base;
+}
+
+export interface DedupeEntityOptions {
+  /** Event timestamps keyed by `sourceTempId`, so separately dated events do not collapse. */
+  occurredAtByTempId?: ReadonlyMap<string, Date | null>;
+  /** Preserve identical triples backed by distinct supporting claims (`sourceTempId`). */
+  perSource?: boolean;
 }
 
 /**
  * Drops empty/incomplete or duplicate `(subject, predicate, object)` triples
  * within one extraction unit (case- and whitespace-insensitive).
+ * Pass `occurredAtByTempId` / `perSource` when separately dated events or
+ * independent supporting claims must stay distinct.
  */
 export function dedupeEntityRelationships(
   relationships: ProposedEntityRelationship[],
+  options: DedupeEntityOptions = {},
 ): ProposedEntityRelationship[] {
   const seen = new Set<string>();
   const out: ProposedEntityRelationship[] = [];
@@ -34,7 +49,9 @@ export function dedupeEntityRelationships(
     const predicate = er.predicate.trim();
     const object = er.object.trim();
     if (!subject || !predicate || !object) continue;
-    const key = entityTripleKey(subject, predicate, object);
+    const occurredAt = options.occurredAtByTempId?.get(er.sourceTempId) ?? null;
+    const baseKey = entityTripleKey(subject, predicate, object, occurredAt);
+    const key = options.perSource ? `${er.sourceTempId}|${baseKey}` : baseKey;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ ...er, subject, predicate, object });
