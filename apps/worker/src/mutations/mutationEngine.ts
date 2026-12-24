@@ -119,13 +119,20 @@ export async function evaluateAndApplyMutations(
       }
     }
 
-    // Expire entity relationships whose supporting claim was just superseded
+    // Expire entity relationships whose supporting claim was just superseded.
+    // Leave invalidAt NULL when validAt is still in the future so
+    // entity_rel_valid_interval_check (invalid_at >= valid_at) never fails.
     if (supersededIds.length > 0) {
+      const nowIso = now.toISOString();
       await tx
         .update(schema.entityRelationships)
         .set({
-          txExpiredAt: now,
-          invalidAt: sql`COALESCE(${schema.entityRelationships.invalidAt}, ${now.toISOString()}::timestamptz)`,
+          txExpiredAt: sql`GREATEST(${schema.entityRelationships.txCreatedAt}, ${nowIso}::timestamptz)`,
+          invalidAt: sql`CASE
+            WHEN ${schema.entityRelationships.invalidAt} IS NOT NULL THEN ${schema.entityRelationships.invalidAt}
+            WHEN ${schema.entityRelationships.validAt} IS NOT NULL AND ${schema.entityRelationships.validAt} > ${nowIso}::timestamptz THEN NULL
+            ELSE ${nowIso}::timestamptz
+          END`,
         })
         .where(
           and(

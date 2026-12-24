@@ -445,6 +445,70 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
     ).toBeNull();
   });
 
+  test("superseding a claim with a future occurredAt expires txExpiredAt without violating valid interval check", async () => {
+    const job1 = await seedChunk(scope, "User starts at Acme in 2030.");
+    const futureId = await insertClaim(
+      scope,
+      "User starts at Acme on 2030-02-01.",
+      "pending_review",
+    );
+    const futureDate = new Date("2030-02-01T00:00:00Z");
+
+    await evaluateAndApplyMutations(
+      buildPayload(job1, {
+        extractedClaims: [
+          {
+            ...extracted(
+              futureId,
+              "future_1",
+              "User starts at Acme on 2030-02-01.",
+            ),
+            occurredAt: futureDate,
+          },
+        ],
+        entityRelationships: [
+          {
+            subject: "User",
+            predicate: "starts_at",
+            object: "Acme",
+            context: "work",
+            reason: "Future start date",
+            sourceTempId: "future_1",
+          },
+        ],
+      }),
+    );
+
+    const job2 = await seedChunk(scope, "User declined the Acme offer.");
+    await evaluateAndApplyMutations(
+      buildPayload(job2, {
+        candidateClaims: [
+          { id: futureId, content: "", kind: "fact", recordedAt: new Date() },
+        ],
+        mutations: [
+          {
+            targetClaimId: futureId,
+            action: "delete",
+            replacementTempId: null,
+            reason: "Offer declined before start date",
+          },
+        ],
+      }),
+    );
+
+    const [row] = await db
+      .select({
+        validAt: schema.entityRelationships.validAt,
+        invalidAt: schema.entityRelationships.invalidAt,
+        txExpiredAt: schema.entityRelationships.txExpiredAt,
+      })
+      .from(schema.entityRelationships)
+      .where(eq(schema.entityRelationships.sourceClaimId, futureId));
+    expect(row?.validAt?.toISOString()).toBe(futureDate.toISOString());
+    expect(row?.invalidAt).toBeNull();
+    expect(row?.txExpiredAt).toBeTruthy();
+  });
+
   test("rejects claim edges that span workspaces at the database level", async () => {
     const mine = await insertClaim(scope, "Workspace A fact.", "active");
     const theirs = await insertClaim(otherScope, "Workspace B fact.", "active");
