@@ -5,9 +5,10 @@ import type { DreamChunk, FilterDecision } from "./noiseGate";
  * Step 4b: pack kept chunks into extraction units (one LLM call each).
  *
  * Kept chunks are grouped in index order up to `maxGroupChunks` without
- * splitting on filtered chunks. When the chunk immediately before a unit was
- * filtered and `attachPrevChunk` is on, it is attached as read-only context
- * (never a claim source), followed by the `precedingText` of the unit's chunks.
+ * splitting on filtered chunks. When `attachPrevChunk` is on, the chunk
+ * immediately before a unit (whether kept or filtered) is attached as read-only
+ * context (never a claim source), followed by the `precedingText` of the
+ * unit's chunks.
  */
 
 export interface ExtractionUnit {
@@ -64,10 +65,7 @@ export function buildExtractionUnits(
     }
     if (!current.length) {
       const before = sorted[i - 1];
-      prevContext =
-        context.attachPrevChunk && before && kept.get(before.id) === false
-          ? before
-          : null;
+      prevContext = context.attachPrevChunk && before ? before : null;
     }
     current.push(chunk);
   });

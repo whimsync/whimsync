@@ -26,7 +26,7 @@ import {
 } from "./consolidator";
 import { buildExtractionUnits } from "./contextPrep";
 import { type DreamChunk, filterChunks } from "./noiseGate";
-import { meanPoolNormalized } from "./retrieval";
+import { bm25QueryTextFromChunks, meanPoolNormalized } from "./retrieval";
 
 /**
  * One consolidation run for a source (Stage 4, DB side):
@@ -64,6 +64,7 @@ export function postgresRetriever(
       workspaceId: data.workspaceId,
       sourceId: data.sourceId,
       queryText,
+      bm25Query: bm25QueryTextFromChunks(unit.chunks.map((c) => c.text)),
       queryEmbedding,
       retrieval,
     });
@@ -83,8 +84,24 @@ async function commitUnit(
     sourceId: data.sourceId,
     claims: result.claims,
   });
-  const first = outcome.unit.chunks[0];
-  const fallbackChunk = (first?.chunkId ?? first?.id) as string;
+  const evidence = outcome.evidence.flatMap((ev) => {
+    // Never attach unresolved excerpts to an arbitrary chunk.
+    if (!ev.chunkId) {
+      console.warn(
+        `[DreamRun] Dropping unresolved evidence excerpt for ${ev.claimTempId} in source ${data.sourceId}.`,
+      );
+      return [];
+    }
+    return [
+      {
+        claimTempId: ev.claimTempId,
+        excerpt: ev.excerpt,
+        chunkId: ev.chunkId,
+        startOffset: ev.startOffset,
+        endOffset: ev.endOffset,
+      },
+    ];
+  });
   const payload: CognitiveExtractionPayload = {
     orgId: data.orgId,
     workspaceId: data.workspaceId,
@@ -96,14 +113,7 @@ async function commitUnit(
     memoryRelationships: result.memoryRelationships,
     entityRelationships: result.entityRelationships,
     mutations: result.mutations,
-    // Excerpts not found verbatim cite the unit's first chunk without offsets
-    evidence: outcome.evidence.map((ev) => ({
-      claimTempId: ev.claimTempId,
-      excerpt: ev.excerpt,
-      chunkId: ev.chunkId ?? fallbackChunk,
-      startOffset: ev.startOffset,
-      endOffset: ev.endOffset,
-    })),
+    evidence,
   };
   try {
     await evaluateAndApplyMutations(payload);

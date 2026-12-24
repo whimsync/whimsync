@@ -40,8 +40,11 @@ export function reciprocalRankFusion(
 }
 
 const TOKEN_RE = /[\p{L}\p{N}][\p{L}\p{N}_.-]*/gu;
+// Preserve single-digit numbers (quantities, counts) while dropping single-letter noise.
 export const tokenize = (text: string) =>
-  (text.toLowerCase().match(TOKEN_RE) ?? []).filter((t) => t.length > 1);
+  (text.toLowerCase().match(TOKEN_RE) ?? []).filter(
+    (t) => t.length > 1 || /\p{N}/u.test(t),
+  );
 
 const BM25_STOPWORDS = new Set([
   "the",
@@ -57,7 +60,6 @@ const BM25_STOPWORDS = new Set([
   "have",
   "has",
   "had",
-  "not",
   "but",
   "you",
   "your",
@@ -86,20 +88,58 @@ const BM25_STOPWORDS = new Set([
   "being",
 ]);
 
+function informativeTerms(text: string): string[] {
+  const cleaned = tokenize(text)
+    .map((t) => t.replace(/[._-]+$/g, ""))
+    .filter((t) => t.length > 1 || /\p{N}/u.test(t));
+  const unique = [...new Set(cleaned)];
+  if (unique.length === 0) return [];
+  const informative = unique.filter((t) => !BM25_STOPWORDS.has(t));
+  return informative.length > 0 ? informative : unique;
+}
+
 /**
  * Normalizes episode text into a deduplicated, bounded term string for
  * ParadeDB BM25 (`|||`) so punctuation or long multi-chunk units do not bloat
- * Tantivy disjunction clauses.
+ * Tantivy disjunction clauses. Preserves negation ("not") and digits.
  */
 export function bm25QueryText(text: string, maxTerms = 128): string {
-  const cleaned = tokenize(text)
-    .map((t) => t.replace(/[._-]+$/g, ""))
-    .filter((t) => t.length > 1);
-  const unique = [...new Set(cleaned)];
-  if (unique.length === 0) return "";
-  const informative = unique.filter((t) => !BM25_STOPWORDS.has(t));
-  const selected = informative.length > 0 ? informative : unique;
-  return selected.slice(0, maxTerms).join(" ");
+  return informativeTerms(text).slice(0, maxTerms).join(" ");
+}
+
+/**
+ * Builds a bounded BM25 query by allocating the term budget round-robin across
+ * a unit's chunks so informative terms near the tail of the unit are not dropped.
+ */
+export function bm25QueryTextFromChunks(
+  chunks: string[],
+  maxTerms = 128,
+): string {
+  if (chunks.length <= 1) return bm25QueryText(chunks[0] ?? "", maxTerms);
+  const perChunk = chunks.map((chunk) => informativeTerms(chunk));
+  const selected: string[] = [];
+  const seen = new Set<string>();
+  const cursors = new Array<number>(perChunk.length).fill(0);
+
+  while (selected.length < maxTerms) {
+    let added = false;
+    for (let i = 0; i < perChunk.length && selected.length < maxTerms; i++) {
+      const terms = perChunk[i] as string[];
+      let idx = cursors[i] as number;
+      while (idx < terms.length && seen.has(terms[idx] as string)) idx++;
+      if (idx < terms.length) {
+        const term = terms[idx] as string;
+        seen.add(term);
+        selected.push(term);
+        cursors[i] = idx + 1;
+        added = true;
+      } else {
+        cursors[i] = terms.length;
+      }
+    }
+    if (!added) break;
+  }
+  return selected.join(" ");
 }
 
 /**

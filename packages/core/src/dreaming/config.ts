@@ -35,7 +35,7 @@ export const DreamingConfigSchema = z.object({
     jevModel: z.string().min(1),
   }),
   context: z.object({
-    /** Attach a filtered predecessor as read-only context. */
+    /** Attach the preceding chunk as read-only context for each unit. */
     attachPrevChunk: z.boolean(),
     /** Maximum kept chunks grouped into one extraction unit. */
     maxGroupChunks: z.number().int().min(1).max(64),
@@ -74,18 +74,18 @@ export const DEFAULT_DREAMING_CONFIG: DreamingConfig = {
   filter: {
     threshold: 0.35,
     batchSize: 25,
-    timeoutMs: 5000,
+    timeoutMs: 15000,
     concurrency: 5,
     failOpen: true,
     jevModel: "jev-latest",
   },
   context: {
     attachPrevChunk: true,
-    maxGroupChunks: 25,
+    maxGroupChunks: 4,
   },
   retrieval: {
     strategy: "hybrid_recent",
-    topK: 15,
+    topK: 25,
     recentK: 5,
     rrfK: 60,
   },
@@ -93,7 +93,7 @@ export const DEFAULT_DREAMING_CONFIG: DreamingConfig = {
     model: "gemini-3.5-flash-lite",
     temperature: 0,
     maxOutputTokens: 32768,
-    promptVariant: "default",
+    promptVariant: "strict",
   },
   schedule: {
     flushChunkThreshold: 15,

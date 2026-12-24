@@ -48,16 +48,13 @@ const EXAM = "I have an exam tomorrow.";
 
 /** Scores chunks by content: anything with "mic check" or QUESTION is noise. */
 const fakeJev: JevCaller = async (req) => {
-  const state = req.state as { chunks: string[] };
+  const state = req.state as Record<string, unknown>;
   return {
     answers: Object.fromEntries(
       Object.keys(req.questions).map((k) => {
         const idx = Number(k.replace("chunk_", ""));
-        const text = state.chunks[idx];
-        return [
-          k,
-          text?.includes("mic check") || text === QUESTION ? 0.1 : 0.9,
-        ];
+        const text = String(state[`c${idx}`] ?? "");
+        return [k, text.includes("mic check") || text === QUESTION ? 0.1 : 0.9];
       }),
     ),
     inputTokens: 10,

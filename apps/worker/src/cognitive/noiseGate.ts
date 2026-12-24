@@ -8,8 +8,10 @@ import {
 /**
  * Step 4a: drop noisy chunks before consolidation using TypeSafe Jev.
  *
- * Each batch sends `state: { chunks, rubrics }` and one `noul` question
- * (`chunk_0` .. `chunk_{n-1}`) referencing `chunks[i]` and `rubrics.*`.
+ * Each batch sends `state: { rubrics, c0, c1, ... }` and one `noul` question
+ * (`chunk_0` .. `chunk_{n-1}`) targeting `` `c{i}` `` directly (named keys avoid
+ * the cross-chunk score bleeding seen with `chunks[i]` array indexing while
+ * keeping surrounding entries in `state` for pronoun/reference resolution).
  * A failed or timed-out batch passes all its chunks (`score = null`) when
  * `failOpen` is set, so ingestion never stalls on the filter.
  */
@@ -49,12 +51,10 @@ export interface NoiseGateDeps {
 
 export const JEV_NOISE_RUBRICS = {
   question:
-    "Does this chunk contain at least one substantive, standalone fact about a specific subject's own situation (a person, the user, a company, team, project, or product) worth storing as an atomic memory?",
-  focus:
-    "Judge by the strongest single claim, ignoring surrounding headers, footers, page numbers, or broken tables. The subject may be named explicitly or referenced in context ('I', 'the Company', 'the project'). Separate situated facts about a specific actor from general domain knowledge and document metadata.",
-  true: "States a concrete state, trait, recurring pattern, preference, decision, plan, expectation, metric, constraint, or dated event belonging to a specific subject—even without numbers (e.g., a user's tool preference, a team's launch delay, a company's seasonal sales pattern, or its financial exposure).",
+    "Does THIS entry itself introduce at least one new, actor-specific memory worth recording—semantic/static, episodic, actor-owned procedural (own workflow/habit/SOP), or dynamic/temporal/bi-temporal—using surrounding entries only to resolve references?",
+  true: "Contains a new fact, preference, relationship, constraint, meaningful experience/milestone, actor-owned/adopted workflow, habit, or internal SOP, or a consequential state change, plan, deadline, or temporary condition belonging to a specific actor (person, user, team, company, project)—even when embedded in a question/request or referring back to a prior entry ('the first one', 'it', 'that').",
   false:
-    "Contains no entity-specific memory. General educational, scientific, or technical knowledge, definitions, tutorials, and research findings are false even if they include numbers or academic 'we' (describing a general method or result is not an entity memory). Also false: title/author blocks, garbled OCR, tables of contents, exhibit/filing indexes (even when rows list entity names and dates), legal boilerplate, and chat filler.",
+    "Pure social filler, greetings, thanks, praise, cheerleading, or reactions/echoes with no new fact; purely descriptive photo/media captions; assistant-/third-party-authored advice, drills, numbered guides, checklists, recipes, templates, recommendations, or continuation bullets (even tailored to the user's topic) unless the actor explicitly adopts them here; bare one-off requests with no actor fact; or document metadata/TOC/legal boilerplate. Never inherit relevance from another entry.",
 } as const;
 
 /** Splits sorted chunks into fixed-size batches. */
@@ -71,16 +71,20 @@ export function planBatches(
 }
 
 const chunkKey = (index: number) => `chunk_${index}`;
+const stateEntryKey = (index: number) => `c${index}`;
 
 /** Builds the `{ state, questions }` payload for one Jev batch request. */
 export function buildJevBatchPayload(batch: DreamChunk[]): {
-  state: { chunks: string[]; rubrics: typeof JEV_NOISE_RUBRICS };
+  state: {
+    rubrics: typeof JEV_NOISE_RUBRICS;
+    [entryKey: string]: string | typeof JEV_NOISE_RUBRICS;
+  };
   questions: Record<string, NoulQuestion>;
 } {
   return {
     state: {
-      chunks: batch.map((c) => c.text),
       rubrics: JEV_NOISE_RUBRICS,
+      ...Object.fromEntries(batch.map((c, i) => [stateEntryKey(i), c.text])),
     },
     questions: Object.fromEntries(
       batch.map((_, i) => [
@@ -88,9 +92,8 @@ export function buildJevBatchPayload(batch: DreamChunk[]): {
         {
           type: "noul" as const,
           instructions: {
-            question: "`rubrics.question`",
-            focus: "`rubrics.focus`",
-            chunk: `\`chunks[${i}]\``,
+            rule: "`rubrics.question`",
+            target: `\`${stateEntryKey(i)}\` ONLY (other c* keys are read-only context for pronouns)`,
           },
           criteria: {
             true: "`rubrics.true`",
