@@ -2,8 +2,20 @@ import type {
   CognitiveExtractionPayload,
   ProposedMutation,
 } from "@whimsync/core";
-import { and, asc, db, eq, inArray, isNull, schema, sql } from "@whimsync/db";
+import {
+  and,
+  asc,
+  db,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  or,
+  schema,
+  sql,
+} from "@whimsync/db";
 import { markSpansConsolidated } from "../services/dreamProgress";
+import { retainedCitations, retireEdges } from "./claimLifecycle";
 import {
   dedupeEntityRelationships,
   entityTripleKey,
@@ -48,6 +60,8 @@ export async function evaluateAndApplyMutations(
   // Also pre-seed known candidate claims so edges between old and new resolve cleanly
   const candidateIds = new Set<string>();
   for (const candidate of payload.candidateClaims) {
+    if (extractedTempIds.has(candidate.id))
+      throw Error("Candidate and temporary claim IDs overlap");
     candidateIds.add(candidate.id);
     if (
       !duplicateTempIds.has(candidate.id) &&
@@ -63,12 +77,14 @@ export async function evaluateAndApplyMutations(
     extractedTempIds,
     duplicateTempIds,
   );
-  for (const { mutation, reason } of rejected) {
-    console.warn(
-      `[MutationEngine] Skipping invalid ${mutation.action} mutation on ${mutation.targetClaimId} (source ${payload.sourceId}): ${reason}`,
-    );
-  }
+  if (rejected.length || duplicateTempIds.size)
+    throw Error("Invalid mutation or ambiguous claim ID");
 
+  const linkedCandidates = new Set(
+    payload.memoryRelationships
+      .flatMap((r) => [r.sourceTempId, r.targetIdOrTempId])
+      .filter((id) => candidateIds.has(id)),
+  );
   const claimById = new Map(
     payload.extractedClaims.map((claim) => [claim.id, claim]),
   );
@@ -78,12 +94,17 @@ export async function evaluateAndApplyMutations(
     // Lock every claim this unit changes in ID order, as an append's metadata
     // sync does, so transactions sharing claims cannot deadlock
     const changedClaimIds = [
+      ...linkedCandidates,
       ...validMutations.map((m) => m.targetClaimId),
       ...payload.extractedClaims.map((c) => c.id),
     ];
     if (changedClaimIds.length > 0) {
-      await tx
-        .select({ id: schema.memoryClaims.id })
+      const locked = await tx
+        .select({
+          id: schema.memoryClaims.id,
+          status: schema.memoryClaims.status,
+          forgetAfter: schema.memoryClaims.forgetAfter,
+        })
         .from(schema.memoryClaims)
         .where(
           and(
@@ -93,59 +114,56 @@ export async function evaluateAndApplyMutations(
         )
         .orderBy(asc(schema.memoryClaims.id))
         .for("no key update");
+      const live = new Set(
+        locked
+          .filter(
+            (row) =>
+              row.status === "active" &&
+              (!row.forgetAfter || row.forgetAfter > now),
+          )
+          .map((row) => row.id),
+      );
+      for (const id of linkedCandidates)
+        if (!live.has(id)) linkedCandidates.delete(id);
     }
 
-    // 1. Supersede existing active candidate claims targeted by validated update/delete mutations
+    // 1. Require the selected version to still be live at commit.
     const appliedUpdates: ProposedMutation[] = [];
     const supersededIds: string[] = [];
     for (const mutation of validMutations) {
       const [superseded] = await tx
         .update(schema.memoryClaims)
-        .set({ status: "superseded", updatedAt: now })
+        .set({
+          status: mutation.action === "update" ? "superseded" : "retracted",
+          retractionReason:
+            mutation.action === "retract" ? mutation.reason : null,
+          updatedAt: now,
+        })
         .where(
           and(
             eq(schema.memoryClaims.id, mutation.targetClaimId),
             eq(schema.memoryClaims.workspaceId, payload.workspaceId),
             eq(schema.memoryClaims.status, "active"),
+            or(
+              isNull(schema.memoryClaims.forgetAfter),
+              gt(schema.memoryClaims.forgetAfter, sql`now()`),
+            ),
           ),
         )
         .returning({ id: schema.memoryClaims.id });
 
-      if (superseded) {
-        supersededIds.push(superseded.id);
-        if (mutation.action === "update") {
-          appliedUpdates.push(mutation);
-        }
+      if (!superseded) throw Error("Stale mutation target");
+      supersededIds.push(superseded.id);
+      if (mutation.action === "update") {
+        appliedUpdates.push(mutation);
       }
     }
 
-    // Expire entity relationships whose supporting claim was just superseded.
-    // Leave invalidAt NULL when validAt is still in the future so
-    // entity_rel_valid_interval_check (invalid_at >= valid_at) never fails.
-    if (supersededIds.length > 0) {
-      const nowIso = now.toISOString();
-      await tx
-        .update(schema.entityRelationships)
-        .set({
-          txExpiredAt: sql`GREATEST(${schema.entityRelationships.txCreatedAt}, ${nowIso}::timestamptz)`,
-          invalidAt: sql`CASE
-            WHEN ${schema.entityRelationships.invalidAt} IS NOT NULL THEN ${schema.entityRelationships.invalidAt}
-            WHEN ${schema.entityRelationships.validAt} IS NOT NULL AND ${schema.entityRelationships.validAt} > ${nowIso}::timestamptz THEN NULL
-            ELSE ${nowIso}::timestamptz
-          END`,
-        })
-        .where(
-          and(
-            eq(schema.entityRelationships.workspaceId, payload.workspaceId),
-            inArray(schema.entityRelationships.sourceClaimId, supersededIds),
-            isNull(schema.entityRelationships.txExpiredAt),
-          ),
-        );
-    }
+    await retireEdges(tx, payload.workspaceId, supersededIds);
 
     // 2. Activate the pending claims persisted for this unit.
     if (payload.extractedClaims.length > 0) {
-      await tx
+      const activated = await tx
         .update(schema.memoryClaims)
         .set({ status: "active", updatedAt: new Date() })
         .where(
@@ -158,10 +176,14 @@ export async function evaluateAndApplyMutations(
               payload.extractedClaims.map((claim) => claim.id),
             ),
           ),
-        );
+        )
+        .returning({ id: schema.memoryClaims.id });
+      if (activated.length !== payload.extractedClaims.length)
+        throw Error("Missing pending claim");
     }
 
     // 2b. Link replacement claims to the candidates they superseded.
+    const evidenceToInsert: (typeof schema.evidence.$inferInsert)[] = [];
     const updateEdges = [];
     for (const mutation of appliedUpdates) {
       const replacementUUID = mutation.replacementTempId
@@ -170,6 +192,15 @@ export async function evaluateAndApplyMutations(
       if (!replacementUUID || replacementUUID === mutation.targetClaimId) {
         continue;
       }
+      evidenceToInsert.push(
+        ...(await retainedCitations(
+          tx,
+          payload.workspaceId,
+          mutation.targetClaimId,
+          replacementUUID,
+          mutation.retainedEvidence ?? [],
+        )),
+      );
       updateEdges.push({
         ...scope,
         sourceClaimId: replacementUUID,
@@ -188,7 +219,6 @@ export async function evaluateAndApplyMutations(
     }
 
     // 3. Evidence citations linking active claims to the chunk holding each excerpt
-    const evidenceToInsert = [];
     for (const ev of payload.evidence) {
       const targetUUID = tempIdToUUID.get(ev.claimTempId);
       if (targetUUID) {
@@ -210,10 +240,22 @@ export async function evaluateAndApplyMutations(
     const relsToInsert = [];
     for (const rel of payload.memoryRelationships) {
       const sourceUUID = tempIdToUUID.get(rel.sourceTempId);
-      const targetUUID =
-        tempIdToUUID.get(rel.targetIdOrTempId) ?? rel.targetIdOrTempId;
+      const targetUUID = tempIdToUUID.get(rel.targetIdOrTempId);
+      if (!targetUUID || !sourceUUID)
+        throw Error("Unknown semantic edge endpoint");
+      if (
+        supersededIds.includes(sourceUUID) ||
+        supersededIds.includes(targetUUID)
+      )
+        continue;
 
-      if (sourceUUID && targetUUID && sourceUUID !== targetUUID) {
+      if (
+        [sourceUUID, targetUUID].some(
+          (id) => candidateIds.has(id) && !linkedCandidates.has(id),
+        )
+      )
+        continue;
+      if (sourceUUID !== targetUUID) {
         relsToInsert.push({
           ...scope,
           sourceClaimId: sourceUUID,

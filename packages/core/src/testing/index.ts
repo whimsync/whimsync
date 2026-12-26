@@ -44,5 +44,9 @@ export function redisStartingLater() {
     });
     stop = () => proxy.stop(true);
   };
-  return { url: `redis://127.0.0.1:${port}`, start, stop: () => stop() };
+  // Keep the producer's logical database and credentials through the proxy.
+  const proxyUrl = new URL(target);
+  proxyUrl.hostname = "127.0.0.1";
+  proxyUrl.port = String(port);
+  return { url: proxyUrl.href, start, stop: () => stop() };
 }

@@ -1,3 +1,4 @@
+import type { InferenceOptions } from "@whimsync/core";
 import {
   type CandidateClaim,
   type CognitiveExtractionResult,
@@ -11,9 +12,11 @@ import {
   type ExtractionPromptContext,
   systemInstructionFor,
 } from "../prompts/prompts";
-import { getAiClient } from "./aiClient";
+import { structuredInference } from "./structuredInference";
 
-export interface ExtractionOptions extends ExtractionPromptContext {
+export interface ExtractionOptions
+  extends ExtractionPromptContext,
+    Partial<InferenceOptions> {
   model?: string;
   temperature?: number;
   maxOutputTokens?: number;
@@ -27,7 +30,6 @@ export async function executeStructuredExtraction(
   candidateClaims: CandidateClaim[],
   options: ExtractionOptions = {},
 ): Promise<CognitiveExtractionResult> {
-  const ai = getAiClient();
   const model = options.model ?? (process.env.LLM_MODEL as string);
   const promptText = buildCognitiveExtractionPrompt(
     episodeText,
@@ -35,38 +37,16 @@ export async function executeStructuredExtraction(
     options,
   );
 
-  const response = await ai.models.generateContent({
+  const rawJson = await structuredInference({
     model,
-    contents: promptText,
-    config: {
-      systemInstruction: systemInstructionFor(options.promptVariant),
-      responseMimeType: "application/json",
-      responseJsonSchema: CognitiveExtractionResultJsonSchema,
-      temperature: options.temperature ?? 0.0,
-      maxOutputTokens: options.maxOutputTokens ?? 32768,
-    },
+    provider: options.provider,
+    reasoning: options.reasoning,
+    system: systemInstructionFor(options.promptVariant, options.sourceContexts),
+    input: promptText,
+    schema: CognitiveExtractionResultJsonSchema,
+    temperature: options.temperature,
+    maxOutputTokens: options.maxOutputTokens ?? 32768,
+    onUsage: options.onUsage,
   });
-
-  options.onUsage?.({
-    model,
-    calls: 1,
-    inputTokens: response.usageMetadata?.promptTokenCount ?? 0,
-    outputTokens: response.usageMetadata?.candidatesTokenCount ?? 0,
-  });
-
-  const responseText = response.text;
-  if (!responseText) {
-    throw new Error("Received empty text response from Gemini API.");
-  }
-
-  let rawJson: unknown;
-  try {
-    rawJson = JSON.parse(responseText);
-  } catch (err) {
-    throw new Error(
-      `Failed to parse Gemini structured output as JSON: ${String(err)}`,
-    );
-  }
-
   return CognitiveExtractionResultSchema.parse(rawJson);
 }

@@ -76,16 +76,14 @@ export const claimStatusEnum = pgEnum("claim_status", [
   "pending_review",
   "active",
   "superseded",
-  "deleted",
+  "retracted",
+  "expired",
 ]);
 
 export const memoryRelationEnum = pgEnum("memory_relation", [
   "UPDATES",
-  "EXTENDS",
-  "SUPPORTS",
   "CONTRADICTS",
   "DERIVES",
-  "MENTIONS",
 ]);
 
 export type OrgRole = (typeof orgRoleEnum.enumValues)[number];

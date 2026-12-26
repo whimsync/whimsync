@@ -8,18 +8,11 @@ import {
   type ExtractionOptions,
   executeStructuredExtraction,
 } from "../services/llmService";
-import {
-  buildExtractionUnits,
-  type ExtractionUnit,
-  unitRawText,
-  unitText,
-} from "./contextPrep";
-import {
-  type DreamChunk,
-  type FilterResult,
-  filterChunks,
-  type NoiseGateDeps,
-} from "./noiseGate";
+import { type ExtractionUnit, unitRawText, unitText } from "./contextPrep";
+import { evidenceMatcher } from "./evidenceMatcher";
+import type { DreamChunk, FilterResult, NoiseGateDeps } from "./noiseGate";
+import { prepareRun } from "./prepareRun";
+import type { Analysis, Summarize } from "./sourceAnalysis";
 
 /**
  * Stage 4 orchestration: filter (4a) -> context prep (4b) -> prior-claim
@@ -47,10 +40,13 @@ export interface UnitOutcome {
   evidence: ResolvedEvidence[];
   usage: ModelUsage | null;
   latencyMs: number;
+  diagnostics?: IngestionStats[];
+  droppedClaims?: number;
   error?: string;
 }
 
 export interface DreamOutcome {
+  analysis: Analysis;
   filter: FilterResult;
   units: UnitOutcome[];
   latencyMs: number;
@@ -68,6 +64,7 @@ export type Extract = (
 ) => Promise<CognitiveExtractionResult>;
 
 export interface DreamDeps extends NoiseGateDeps {
+  summarize?: Summarize;
   retrieve: CandidateRetriever;
   extract?: Extract;
   now?: Date;
@@ -79,49 +76,135 @@ export interface DreamDeps extends NoiseGateDeps {
   concurrency?: number;
 }
 
-/**
- * Locates each claim's verbatim excerpt inside its declared chunk.
- * If missing there, auto-repairs only when exactly one chunk in the unit holds
- * an exact match; missing or ambiguous excerpts remain unresolved (`chunkId: null`).
- */
+export function ingestionStats(ingestionId: string, contentType?: string) {
+  return {
+    ingestionId,
+    contentType: contentType ?? "unknown",
+    proposedClaims: 0,
+    acceptedClaims: 0,
+    duplicateClaims: 0,
+    unsupportedClaims: 0,
+    emptyClaims: 0,
+    evidence: {
+      exact: 0,
+      whitespaceNormalized: 0,
+      markdownNormalized: 0,
+      unresolved: 0,
+    },
+  };
+}
+export type IngestionStats = ReturnType<typeof ingestionStats>;
+
+function resolveClaims(
+  claims: CognitiveExtractionResult["claims"],
+  chunks: DreamChunk[],
+) {
+  const match = evidenceMatcher(chunks);
+  return claims.map((claim) => ({
+    claim,
+    citations: claim.evidence.map((ev) => {
+      const hit = match(ev.chunkIndex, ev.excerpt);
+      const chunk = hit?.chunk;
+      const start = hit ? (hit.chunk.offset ?? 0) + hit.start : null;
+      const resolved: ResolvedEvidence = {
+        claimTempId: claim.tempId,
+        excerpt: hit ? hit.chunk.text.slice(hit.start, hit.end) : ev.excerpt,
+        chunkId: chunk?.chunkId ?? chunk?.id ?? null,
+        startOffset: start,
+        endOffset: hit ? (hit.chunk.offset ?? 0) + hit.end : null,
+      };
+      return {
+        resolved,
+        chunk: chunk ?? chunks.find((c) => c.index === ev.chunkIndex),
+        method: hit?.method ?? ("unresolved" as const),
+      };
+    }),
+  }));
+}
+
 export function resolveEvidence(
   claims: CognitiveExtractionResult["claims"],
   chunks: DreamChunk[],
 ): ResolvedEvidence[] {
-  const byIndex = new Map<number, DreamChunk>(chunks.map((c) => [c.index, c]));
-  const out: ResolvedEvidence[] = [];
+  return resolveClaims(claims, chunks).flatMap((c) =>
+    c.citations.map((e) => e.resolved),
+  );
+}
 
-  for (const claim of claims) {
-    for (const ev of claim.evidence) {
-      const find = (c: DreamChunk) =>
-        ev.excerpt ? c.text.indexOf(ev.excerpt) : -1;
-      const declared = byIndex.get(ev.chunkIndex);
-      const declaredFound = declared ? find(declared) : -1;
-
-      let chunk: DreamChunk | null = null;
-      let found = -1;
-      if (declared && declaredFound !== -1) {
-        chunk = declared;
-        found = declaredFound;
-      } else if (ev.excerpt) {
-        const matches = chunks.filter((c) => find(c) !== -1);
-        if (matches.length === 1) {
-          chunk = matches[0] as DreamChunk;
-          found = find(chunk);
-        }
-      }
-
-      const start = chunk && found !== -1 ? found + (chunk.offset ?? 0) : null;
-      out.push({
-        claimTempId: claim.tempId,
-        excerpt: ev.excerpt,
-        chunkId: chunk ? (chunk.chunkId ?? chunk.id) : null,
-        startOffset: start,
-        endOffset: start === null ? null : start + ev.excerpt.length,
-      });
-    }
+export function groundedResult(
+  result: CognitiveExtractionResult,
+  chunks: DreamChunk[],
+) {
+  const seen = new Set<string>();
+  const ids = new Set<string>();
+  const all = new Set(result.claims.map((c) => c.tempId));
+  if (all.size !== result.claims.length) throw Error("Duplicate claim tempId");
+  const stats = new Map<string, IngestionStats>();
+  const single =
+    new Set(chunks.map((c) => c.ingestionId)).size === 1
+      ? chunks[0]
+      : undefined;
+  function bucket(chunk?: DreamChunk) {
+    const id = chunk?.ingestionId ?? "unattributed";
+    const row =
+      stats.get(id) ?? ingestionStats(id, chunk?.context?.contentType);
+    stats.set(id, row);
+    return row;
   }
-  return out;
+  const claims: CognitiveExtractionResult["claims"] = [];
+  const evidence: ResolvedEvidence[] = [];
+  for (const { claim, citations } of resolveClaims(result.claims, chunks)) {
+    const valid = citations.filter((e) => e.resolved.chunkId);
+    // Assign a cross-turn claim once, to its first resolved span. Count each
+    // excerpt against its own span. Never guess between unrelated ingestions.
+    const row = bucket(valid[0]?.chunk ?? citations[0]?.chunk ?? single);
+    row.proposedClaims++;
+    for (const e of citations) bucket(e.chunk ?? single).evidence[e.method]++;
+    const key = claim.content.trim().replace(/\s+/g, " ");
+    if (!key) {
+      row.emptyClaims++;
+      continue;
+    }
+    if (!valid.length) {
+      row.unsupportedClaims++;
+      continue;
+    }
+    if (seen.has(key)) {
+      row.duplicateClaims++;
+      continue;
+    }
+    seen.add(key);
+    ids.add(claim.tempId);
+    row.acceptedClaims++;
+    claims.push({
+      ...claim,
+      evidence: valid.map((e) => ({
+        chunkIndex: e.chunk?.index ?? 0,
+        excerpt: e.resolved.excerpt,
+      })),
+    });
+    evidence.push(...valid.map((e) => e.resolved));
+  }
+  return {
+    diagnostics: [...stats.values()],
+    evidence,
+    result: {
+      claims,
+      memoryRelationships: result.memoryRelationships.filter(
+        (r) =>
+          ids.has(r.sourceTempId) &&
+          (!all.has(r.targetIdOrTempId) || ids.has(r.targetIdOrTempId)),
+      ),
+      entityRelationships: result.entityRelationships.filter((r) =>
+        ids.has(r.sourceTempId),
+      ),
+      mutations: result.mutations.filter((m) =>
+        m.action === "update"
+          ? !!m.replacementTempId && ids.has(m.replacementTempId)
+          : claims.length === result.claims.length && !m.replacementTempId,
+      ),
+    },
+  };
 }
 
 export async function consolidateUnit(
@@ -139,21 +222,27 @@ export async function consolidateUnit(
       config.retrieval.topK === 0 ? [] : await deps.retrieve(unit, queryText);
     const extract = deps.extract ?? executeStructuredExtraction;
     const result = await extract(episodeText, candidates, {
+      provider: config.consolidation.provider,
+      reasoning: config.consolidation.reasoning,
       model: config.consolidation.model,
       temperature: config.consolidation.temperature,
       maxOutputTokens: config.consolidation.maxOutputTokens,
       promptVariant: config.consolidation.promptVariant,
+      sourceContexts: unit.chunks.flatMap((c) =>
+        c.context ? [{ index: c.index, ...c.context }] : [],
+      ),
       prevContext: unit.prevContext?.text ?? null,
       now: deps.now ?? new Date(),
       onUsage: (u) => {
         usage = u;
       },
     });
+    const grounded = groundedResult(result, unit.chunks);
     return {
       unit,
       candidates,
-      result,
-      evidence: resolveEvidence(result.claims, unit.chunks),
+      droppedClaims: result.claims.length - grounded.result.claims.length,
+      ...grounded,
       usage,
       latencyMs: performance.now() - start,
     };
@@ -171,16 +260,12 @@ export async function consolidateUnit(
 }
 
 export async function runDreamPipeline(
-  input: { chunks: DreamChunk[] },
+  input: Parameters<typeof prepareRun>[0],
   config: DreamingConfig,
   deps: DreamDeps,
 ): Promise<DreamOutcome> {
   const start = performance.now();
-  const filter = await filterChunks(input, config.filter, deps);
-  const units = buildExtractionUnits(
-    { ...input, decisions: filter.decisions },
-    config.context,
-  );
+  const { units, analysis, filter } = await prepareRun(input, config, deps);
 
   const outcomes: UnitOutcome[] = new Array(units.length);
   let next = 0;
@@ -199,5 +284,10 @@ export async function runDreamPipeline(
   );
   await Promise.all(workers);
 
-  return { filter, units: outcomes, latencyMs: performance.now() - start };
+  return {
+    analysis,
+    filter,
+    units: outcomes,
+    latencyMs: performance.now() - start,
+  };
 }

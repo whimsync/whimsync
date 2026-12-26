@@ -20,7 +20,22 @@ export type PromptVariant = (typeof PROMPT_VARIANTS)[number];
 export const DREAMING_MODES = ["dynamic", "instant"] as const;
 export type DreamingMode = (typeof DREAMING_MODES)[number];
 
+const inference = {
+  provider: z.enum(["gemini", "openai", "anthropic"]),
+  reasoning: z.enum(["default", "low", "medium", "high"]),
+};
+export type InferenceOptions = Pick<
+  DreamingConfig["summary"],
+  "provider" | "reasoning"
+>;
+
 export const DreamingConfigSchema = z.object({
+  summary: z.object({
+    ...inference,
+    enabled: z.boolean(),
+    model: z.string().min(1),
+    timeoutMs: z.number().int().min(100),
+  }),
   filter: z.object({
     /** Chunks scoring below this are marked `filtered`. */
     threshold: z.number().min(0).max(1),
@@ -37,8 +52,12 @@ export const DreamingConfigSchema = z.object({
   context: z.object({
     /** Attach the preceding chunk as read-only context for each unit. */
     attachPrevChunk: z.boolean(),
+    targetTokens: z.number().int().positive().optional(),
     /** Maximum kept chunks grouped into one extraction unit. */
-    maxGroupChunks: z.number().int().min(1).max(64),
+    maxGroupChunks: z.union([
+      z.number().int().min(1).max(64),
+      z.literal("all"),
+    ]),
   }),
   retrieval: z.object({
     strategy: z.enum(RETRIEVAL_STRATEGIES),
@@ -48,12 +67,17 @@ export const DreamingConfigSchema = z.object({
     /** Reciprocal-rank-fusion constant. */
     rrfK: z.number().int().min(1),
   }),
-  consolidation: z.object({
-    model: z.string().min(1),
-    temperature: z.number().min(0).max(2),
-    maxOutputTokens: z.number().int().min(256),
-    promptVariant: z.enum(PROMPT_VARIANTS),
-  }),
+  consolidation: z
+    .object({
+      ...inference,
+      model: z.string().min(1),
+      temperature: z.number().min(0).max(2),
+      maxOutputTokens: z.union([z.literal(0), z.number().int().min(256)]),
+      promptVariant: z.enum(PROMPT_VARIANTS),
+    })
+    .refine((c) => c.provider !== "anthropic" || c.maxOutputTokens > 0, {
+      message: "Anthropic requires a positive maxOutputTokens",
+    }),
   schedule: z.object({
     /** Flush immediately once pending chunks reach this count. */
     flushChunkThreshold: z.number().int().min(1),
@@ -71,6 +95,13 @@ type DeepPartial<T> = {
 export type DreamingConfigOverrides = DeepPartial<DreamingConfig>;
 
 export const DEFAULT_DREAMING_CONFIG: DreamingConfig = {
+  summary: {
+    provider: "gemini",
+    reasoning: "default",
+    enabled: true,
+    model: "gemini-3.1-flash-lite",
+    timeoutMs: 90000,
+  },
   filter: {
     threshold: 0.35,
     batchSize: 25,
@@ -90,6 +121,8 @@ export const DEFAULT_DREAMING_CONFIG: DreamingConfig = {
     rrfK: 60,
   },
   consolidation: {
+    provider: "gemini",
+    reasoning: "default",
     model: "gemini-3.5-flash-lite",
     temperature: 0,
     maxOutputTokens: 32768,
@@ -143,6 +176,17 @@ export function dreamingOverridesFromEnv(
   env: Record<string, string | undefined>,
 ): DreamingConfigOverrides {
   return {
+    summary: {
+      enabled: bool(env.DREAM_SUMMARY_ENABLED),
+      provider: (env.DREAM_SUMMARY_PROVIDER || undefined) as
+        | InferenceOptions["provider"]
+        | undefined,
+      reasoning: (env.DREAM_SUMMARY_REASONING || undefined) as
+        | InferenceOptions["reasoning"]
+        | undefined,
+      model: env.DREAM_SUMMARY_MODEL || undefined,
+      timeoutMs: num(env.DREAM_SUMMARY_TIMEOUT_MS),
+    },
     filter: {
       threshold: num(env.DREAM_FILTER_THRESHOLD),
       batchSize: num(env.DREAM_FILTER_BATCH_SIZE),
@@ -153,7 +197,13 @@ export function dreamingOverridesFromEnv(
     },
     context: {
       attachPrevChunk: bool(env.DREAM_CONTEXT_PREV_CHUNK),
-      maxGroupChunks: num(env.DREAM_CONTEXT_MAX_GROUP_CHUNKS),
+      targetTokens: num(env.DREAM_CONTEXT_TARGET_TOKENS),
+      maxGroupChunks:
+        env.DREAM_CONTEXT_MAX_GROUP_CHUNKS === "all" ||
+        (!env.DREAM_CONTEXT_MAX_GROUP_CHUNKS &&
+          !!env.DREAM_CONTEXT_TARGET_TOKENS)
+          ? "all"
+          : num(env.DREAM_CONTEXT_MAX_GROUP_CHUNKS),
     },
     retrieval: {
       strategy: env.DREAM_RETRIEVAL as RetrievalStrategy | undefined,
@@ -162,6 +212,12 @@ export function dreamingOverridesFromEnv(
       rrfK: num(env.DREAM_RETRIEVAL_RRF_K),
     },
     consolidation: {
+      provider: (env.DREAM_CONSOLIDATION_PROVIDER || undefined) as
+        | InferenceOptions["provider"]
+        | undefined,
+      reasoning: (env.DREAM_CONSOLIDATION_REASONING || undefined) as
+        | InferenceOptions["reasoning"]
+        | undefined,
       model: env.DREAM_CONSOLIDATION_MODEL || env.LLM_MODEL || undefined,
       temperature: num(env.DREAM_CONSOLIDATION_TEMPERATURE),
       maxOutputTokens: num(env.DREAM_CONSOLIDATION_MAX_OUTPUT_TOKENS),

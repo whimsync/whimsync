@@ -1,10 +1,11 @@
 import {
   type CognitiveExtractionPayload,
   type ConsolidationJobData,
+  ContentKind,
   type DreamingConfig,
   resolveDreamingConfig,
 } from "@whimsync/core";
-import { db, eq, schema } from "@whimsync/db";
+import { and, asc, db, eq, isNotNull, schema } from "@whimsync/db";
 import { evaluateAndApplyMutations } from "../mutations/mutationEngine";
 import {
   discardPendingClaims,
@@ -22,10 +23,11 @@ import {
   consolidateUnit,
   type DreamDeps,
   type DreamOutcome,
+  ingestionStats,
   type UnitOutcome,
 } from "./consolidator";
-import { buildExtractionUnits } from "./contextPrep";
-import { type DreamChunk, filterChunks } from "./noiseGate";
+import type { DreamChunk } from "./noiseGate";
+import { prepareRun } from "./prepareRun";
 import { bm25QueryTextFromChunks, meanPoolNormalized } from "./retrieval";
 
 /**
@@ -142,12 +144,17 @@ export async function runConsolidation(
   },
 ): Promise<DreamRunSummary> {
   const config = options.config ?? resolveDreamingConfig(process.env);
-  const [source] = await db
-    .select({ metadata: schema.sources.metadata })
+  const scope = and(
+    eq(schema.sources.id, data.sourceId),
+    eq(schema.sources.workspaceId, data.workspaceId),
+    eq(schema.sources.orgId, data.orgId),
+  );
+  const [exists] = await db
+    .select({ id: schema.sources.id })
     .from(schema.sources)
-    .where(eq(schema.sources.id, data.sourceId))
+    .where(scope)
     .limit(1);
-  if (!source) {
+  if (!exists) {
     // Source deleted after scheduling: nothing left to consolidate
     return {
       claimed: 0,
@@ -169,11 +176,13 @@ export async function runConsolidation(
     failedUnits: 0,
     outcome: null,
   };
-  if (claimed.length === 0) return summary;
+  const firstSpan = claimed[0];
+  if (!firstSpan) return summary;
 
   // Source order across ingestions -> one global index for the pipeline
-  const chunks: DreamChunk[] = claimed.map((c, index) => ({
+  const rawChunks: DreamChunk[] = claimed.map((c, index) => ({
     id: c.id,
+    ingestionId: c.ingestionId,
     chunkId: c.chunkId,
     offset: c.startOffset,
     precedingText: c.precedingText,
@@ -187,14 +196,114 @@ export async function runConsolidation(
   let firstError: string | undefined;
 
   try {
-    const filter = await filterChunks({ chunks }, config.filter, options.deps);
+    // Read after claiming so a replace between scheduling and claiming cannot
+    // attach the old summary to the new content.
+    const ingestionScope = and(
+      eq(schema.ingestions.id, firstSpan.ingestionId),
+      eq(schema.ingestions.sourceId, data.sourceId),
+      eq(schema.ingestions.workspaceId, data.workspaceId),
+    );
+    const [source] = await db
+      .select({
+        metadata: schema.sources.metadata,
+        summary: schema.sources.summary,
+      })
+      .from(schema.sources)
+      .innerJoin(
+        schema.ingestions,
+        eq(schema.ingestions.sourceId, schema.sources.id),
+      )
+      .where(and(scope, ingestionScope));
+    if (!source) return summary;
+    const history = await db
+      .select({
+        id: schema.ingestions.id,
+        type: schema.ingestions.sourceType,
+        summary: schema.ingestions.memorySummary,
+        contentType: schema.ingestions.memoryContentType,
+      })
+      .from(schema.ingestions)
+      .where(
+        and(
+          eq(schema.ingestions.sourceId, data.sourceId),
+          eq(schema.ingestions.workspaceId, data.workspaceId),
+          eq(schema.ingestions.orgId, data.orgId),
+          isNotNull(schema.ingestions.memorySummary),
+        ),
+      )
+      .orderBy(asc(schema.ingestions.createdAt), asc(schema.ingestions.id));
+    const cached = new Map(
+      history.map((h) => [
+        h.id,
+        {
+          summary: h.summary ?? "",
+          contentType: ContentKind.safeParse(h.contentType).data,
+        },
+      ]),
+    );
+    const inlineIds = new Set(
+      claimed
+        .filter((c) => c.sourceType === "inline_text")
+        .map((c) => c.ingestionId),
+    );
+    const previousSummary = history
+      .filter((h) => h.type === "inline_text" && !inlineIds.has(h.id))
+      .map((h) => h.summary)
+      .join("\n\n")
+      .slice(-1800);
+    const { units, analysis, filter, ingestions } = await prepareRun(
+      {
+        chunks: rawChunks,
+        previousSummary,
+        cached,
+        inlineIds,
+        save: async (updates) => {
+          await db.transaction(async (tx) => {
+            const [current] = await tx
+              .select({ summary: schema.sources.summary })
+              .from(schema.sources)
+              .where(scope)
+              .for("update");
+            if (!current || current.summary !== source.summary) return;
+            const [live] = await tx
+              .select({ id: schema.ingestions.id })
+              .from(schema.ingestions)
+              .where(ingestionScope);
+            if (!live) return;
+            for (const [id, context] of updates) {
+              await tx
+                .update(schema.ingestions)
+                .set({
+                  memorySummary: context.summary,
+                  memoryContentType: context.contentType ?? null,
+                })
+                .where(
+                  and(
+                    eq(schema.ingestions.id, id),
+                    eq(schema.ingestions.sourceId, data.sourceId),
+                    eq(schema.ingestions.workspaceId, data.workspaceId),
+                  ),
+                );
+            }
+            const parts = [...cached.values(), ...updates.values()];
+            const perItem = Math.max(1, Math.floor(6000 / parts.length));
+            await tx
+              .update(schema.sources)
+              .set({
+                summary: parts
+                  .map((p) => p.summary.slice(0, perItem))
+                  .join("\n\n"),
+              })
+              .where(scope);
+          });
+        },
+      },
+      config,
+      options.deps ?? {},
+    );
     summary.filtered = filter.decisions.filter((d) => !d.kept).length;
     await recordFilterDecisions(filter.decisions);
 
-    const units = buildExtractionUnits(
-      { chunks, decisions: filter.decisions },
-      config.context,
-    );
     summary.units = units.length;
 
     const unitDeps: DreamDeps = {
@@ -218,7 +327,44 @@ export async function runConsolidation(
       }
     }
 
+    const stats = new Map(
+      ingestions.map((row) => [
+        row.ingestionId,
+        { ...ingestionStats(row.ingestionId), ...row },
+      ]),
+    );
+    for (const unit of unitOutcomes) {
+      for (const counts of unit.diagnostics ?? []) {
+        const total = stats.get(counts.ingestionId) ?? {
+          ...ingestionStats(counts.ingestionId),
+          chunks: 0,
+          filtered: 0,
+        };
+        for (const key of [
+          "proposedClaims",
+          "acceptedClaims",
+          "unsupportedClaims",
+          "duplicateClaims",
+          "emptyClaims",
+        ] as const)
+          total[key] += counts[key];
+        for (const key of [
+          "exact",
+          "whitespaceNormalized",
+          "markdownNormalized",
+          "unresolved",
+        ] as const)
+          total.evidence[key] += counts.evidence[key];
+        stats.set(counts.ingestionId, total);
+      }
+    }
+    for (const row of stats.values())
+      console.log("[DreamRun] Ingestion diagnostics", {
+        sourceId: data.sourceId,
+        ...row,
+      });
     summary.outcome = {
+      analysis,
       filter,
       units: unitOutcomes,
       latencyMs: performance.now() - pipelineStart,
@@ -226,7 +372,7 @@ export async function runConsolidation(
   } catch (err) {
     // Filter failed with fail-open off or decision recording failed: release everything
     firstError ??= err instanceof Error ? err.message : String(err);
-    failedSpanIds.push(...chunks.map((c) => c.id));
+    failedSpanIds.push(...rawChunks.map((c) => c.id));
   }
 
   if (failedSpanIds.length) {

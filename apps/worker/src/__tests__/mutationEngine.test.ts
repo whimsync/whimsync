@@ -8,7 +8,9 @@ mock.module("../services/embeddingService", () => ({
 
 import type { ClaimKind, CognitiveExtractionPayload } from "@whimsync/core";
 import { and, db, eq, inArray, schema } from "@whimsync/db";
+import { expireDueClaims } from "../mutations/claimLifecycle";
 import { evaluateAndApplyMutations } from "../mutations/mutationEngine";
+import { fetchCandidateClaims } from "../services/claimPersistence";
 import {
   cleanupWorkerScopes,
   getIngestion,
@@ -85,6 +87,156 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
 
   afterAll(async () => {
     await cleanupWorkerScopes([scope, otherScope]);
+  });
+
+  test("a mixed citation carries only verified surviving spans through two updates", async () => {
+    const text = "🧪 Pilot uses PostgreSQL and responds in 200ms.";
+    const original = await seedChunk(scope, text);
+    const old = await insertClaim(scope, text, "active");
+    await db.insert(schema.evidence).values({
+      claimId: old,
+      chunkId: original.chunkId,
+      excerpt: text,
+      startOffset: 0,
+      endOffset: text.length,
+    });
+    const keep = "Pilot uses PostgreSQL";
+    let target = old;
+    for (const ms of [350, 410]) {
+      const correction = `Latency is ${ms}ms.`;
+      const job = await seedChunk(scope, correction);
+      const content = `${keep} and responds in ${ms}ms.`;
+      const id = await insertClaim(scope, content, "pending_review");
+      const candidates = await fetchCandidateClaims({
+        ...scope,
+        queryText: "Pilot",
+        queryEmbedding: Array(768).fill(0.1),
+        retrieval: { strategy: "hybrid", topK: 25, recentK: 0, rrfK: 60 },
+      });
+      expect(
+        candidates
+          .find((c) => c.id === target)
+          ?.priorEvidence?.some((e) => e.includes(keep)),
+      ).toBe(true);
+      const payload = buildPayload(job, {
+        candidateClaims: candidates,
+        extractedClaims: [extracted(id, "next", content)],
+        mutations: [
+          {
+            action: "update",
+            targetClaimId: target,
+            replacementTempId: "next",
+            reason: "measurement corrected",
+            retainedEvidence: [keep],
+          },
+        ],
+        evidence: [
+          {
+            claimTempId: "next",
+            chunkId: job.chunkId,
+            excerpt: correction,
+            startOffset: 0,
+            endOffset: correction.length,
+          },
+        ],
+      });
+      await expect(
+        evaluateAndApplyMutations({
+          ...payload,
+          mutations: [
+            { ...payload.mutations[0], retainedEvidence: ["made up"] },
+          ],
+        }),
+      ).rejects.toThrow("Retained citation");
+      await evaluateAndApplyMutations(payload);
+      await expect(evaluateAndApplyMutations(payload)).rejects.toThrow(
+        "Stale mutation",
+      );
+      const rows = await db
+        .select()
+        .from(schema.evidence)
+        .where(eq(schema.evidence.claimId, id));
+      expect(rows).toHaveLength(2);
+      expect(rows.find((r) => r.chunkId === original.chunkId)).toMatchObject({
+        excerpt: keep,
+        startOffset: text.indexOf(keep),
+        endOffset: text.indexOf(keep) + keep.length,
+      });
+      expect(rows.some((r) => r.excerpt === correction)).toBe(true);
+      target = id;
+    }
+  });
+
+  test("retraction records its reason and expiration closes semantic links without erasing version history", async () => {
+    const job = await seedChunk(scope, "I retract that statement.");
+    const old = await insertClaim(scope, "Withdrawn", "active");
+    const due = await insertClaim(scope, "Due", "active");
+    const live = await insertClaim(scope, "Live", "active");
+    const foreign = await insertClaim(otherScope, "Other", "active");
+    await db
+      .update(schema.memoryClaims)
+      .set({ forgetAfter: new Date(0) })
+      .where(inArray(schema.memoryClaims.id, [due, foreign]));
+    await db.insert(schema.memoryRelationships).values(
+      (
+        [
+          [live, old, "CONTRADICTS"],
+          [due, live, "DERIVES"],
+          [live, due, "UPDATES"],
+        ] as const
+      ).map(([sourceClaimId, targetClaimId, relation]) => ({
+        workspaceId: scope.workspaceId,
+        orgId: scope.orgId,
+        sourceClaimId,
+        targetClaimId,
+        relation,
+      })),
+    );
+    await evaluateAndApplyMutations(
+      buildPayload(job, {
+        candidateClaims: [
+          {
+            id: old,
+            content: "Withdrawn",
+            kind: "fact",
+            recordedAt: new Date(),
+          },
+        ],
+        mutations: [
+          { targetClaimId: old, action: "retract", reason: "withdrawn" },
+        ],
+      }),
+    );
+    const status = async (id: string) =>
+      (
+        await db
+          .select()
+          .from(schema.memoryClaims)
+          .where(eq(schema.memoryClaims.id, id))
+      )[0];
+    expect(await status(old)).toMatchObject({
+      status: "retracted",
+      retractionReason: "withdrawn",
+    });
+    const before = await fetchCandidateClaims({
+      ...scope,
+      queryText: "Due",
+      queryEmbedding: Array(768).fill(0.1),
+      retrieval: { strategy: "hybrid_recent", topK: 25, recentK: 5, rrfK: 60 },
+    });
+    expect(before.some((c) => c.id === due)).toBe(false);
+    expect(await expireDueClaims(scope.workspaceId)).toBe(1);
+    expect(await expireDueClaims(scope.workspaceId)).toBe(0);
+    expect((await status(due)).status).toBe("expired");
+    expect((await status(foreign)).status).toBe("active");
+    expect((await status(live)).status).toBe("active");
+    const links = await db
+      .select()
+      .from(schema.memoryRelationships)
+      .where(inArray(schema.memoryRelationships.sourceClaimId, [live, due]));
+    expect(links.filter((l) => !l.txExpiredAt).map((l) => l.relation)).toEqual([
+      "UPDATES",
+    ]);
   });
 
   test("flips `pending_review` to `active`, links evidence, and marks the chunk consolidated", async () => {
@@ -241,7 +393,7 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
     const edge = {
       sourceTempId: a,
       targetIdOrTempId: b,
-      relation: "EXTENDS" as const,
+      relation: "DERIVES" as const,
       reason: "Same tool.",
     };
 
@@ -421,7 +573,7 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
         mutations: [
           {
             targetClaimId: s1Id,
-            action: "delete",
+            action: "retract",
             replacementTempId: null,
             reason: "Caching retired",
           },
@@ -488,7 +640,7 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
         mutations: [
           {
             targetClaimId: futureId,
-            action: "delete",
+            action: "retract",
             replacementTempId: null,
             reason: "Offer declined before start date",
           },
@@ -520,7 +672,7 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
         workspaceId: scope.workspaceId,
         sourceClaimId: mine,
         targetClaimId: theirs,
-        relation: "SUPPORTS",
+        relation: "CONTRADICTS",
       });
     } catch (err) {
       rejection = err;

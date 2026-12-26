@@ -163,6 +163,7 @@ export const memoryClaims = pgTable(
     content: text("content").notNull(),
     kind: claimKindEnum("kind").notNull(),
     status: claimStatusEnum("status").notNull().default("pending_review"),
+    retractionReason: text("retraction_reason"),
     confidence: real("confidence").notNull().default(1.0),
     categories: text("categories").array(),
     // Propagated from sources.metadata for join-free retrieval filtering
@@ -192,6 +193,11 @@ export const memoryClaims = pgTable(
       table.status,
       table.recordedAt,
     ),
+    index("memory_claims_due_idx")
+      .on(table.forgetAfter, table.id)
+      .where(
+        sql`${table.status} = 'active' AND ${table.forgetAfter} IS NOT NULL`,
+      ),
     index("memory_claims_source_idx").on(table.sourceId),
     index("memory_claims_metadata_gin_idx").using(
       "gin",

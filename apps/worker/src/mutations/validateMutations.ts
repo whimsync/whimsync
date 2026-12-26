@@ -65,7 +65,7 @@ export function dedupeEntityRelationships(
  * - `targetClaimId` must belong to the unit's `candidateClaims`.
  * - Each `targetClaimId` may appear at most once per unit (all duplicates rejected).
  * - `update` requires a unique `replacementTempId` present in `extractedClaims`.
- * - `delete` must not specify a `replacementTempId`.
+ * - `retract` must not specify a `replacementTempId`.
  */
 export function validateMutations(
   mutations: ProposedMutation[],
@@ -112,14 +112,22 @@ export function validateMutations(
         });
         continue;
       }
-    } else if (mutation.replacementTempId?.trim()) {
+    } else if (
+      mutation.action !== "retract" ||
+      mutation.replacementTempId?.trim() ||
+      mutation.retainedEvidence?.length
+    ) {
       rejected.push({
         mutation,
-        reason: "delete mutation must not specify replacementTempId",
+        reason: "retract requires no replacement or retained evidence",
       });
       continue;
     }
-    valid.push(mutation);
+    valid.push(
+      mutation.action === "update"
+        ? { ...mutation, replacementTempId: mutation.replacementTempId?.trim() }
+        : mutation,
+    );
   }
   return { valid, rejected };
 }

@@ -99,16 +99,14 @@ Enum claim_status {
   pending_review
   active
   superseded
-  deleted
+  retracted
+  expired
 }
 
 Enum memory_relation {
   UPDATES
-  EXTENDS
-  SUPPORTS
   CONTRADICTS
   DERIVES
-  MENTIONS
 }
 
 // ==========================================
@@ -261,6 +259,8 @@ Table ingestions {
   dreaming dreaming_mode [not null, default: 'dynamic', note: 'When Stage 4 runs: dynamic (debounced per source) | instant']
   dreaming_status dreaming_status [not null, default: 'pending', note: 'Stage 4 consolidation state, independent of indexing readiness (status)']
   parsing_tier parsing_tier [note: 'Parser tier for binary_document (balanced | max); null for text/inline']
+  memory_summary text [note: 'Summary of this ingestion']
+  memory_content_type text [note: 'Semantic category from the same summary call, nullable for legacy summaries']
   parse_metadata jsonb [not null, default: `'{}'::jsonb`, note: 'Internal parser telemetry (pages per engine, figures described, cost-guard flags)']
   error_message text [note: 'Failure reason recorded when status = failed']
 
@@ -361,6 +361,7 @@ Table memory_claims {
   content text [not null]
   kind claim_kind [not null]
   status claim_status [not null, default: 'pending_review']
+  retraction_reason text
   confidence real [not null, default: 1.0]
   categories text[]
   metadata jsonb [not null, default: `'{}'::jsonb`, note: 'Propagated from sources.metadata for join-free retrieval filtering']
@@ -374,6 +375,7 @@ Table memory_claims {
   Indexes {
     (id, workspace_id) [unique, type: btree, name: 'memory_claims_id_ws_key', note: 'Supports same-workspace composite FKs in memory_relationships and entity_relationships']
     (org_id, workspace_id, status, recorded_at) [type: btree, name: 'memory_claims_scope_status_recorded_idx']
+    (forget_after, id) [name: 'memory_claims_due_idx', note: 'Partial index for active claims with non-null forget_after']
     source_id [type: btree, name: 'memory_claims_source_idx']
     metadata [name: 'memory_claims_metadata_gin_idx', note: 'PostgreSQL GIN index: USING gin (metadata jsonb_path_ops)']
     content [name: 'memory_claims_content_fts_idx', note: "PostgreSQL FTS GIN index: USING gin (to_tsvector('english', content))"]

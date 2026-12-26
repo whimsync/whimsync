@@ -10,7 +10,7 @@
 Whimsync is a stateful, explainable AI memory and context engine designed for AI assistants, coding agents, and multi-tenant applications.
 
 ### Core Implemented Capabilities
-- **Single-Call Cognitive Extraction:** Evaluates an incoming chunk against prior candidate claims in a single structured Gemini call, proposing claims, semantic relationship edges, entity quintuplets, and mutations.
+- **Single-Call Cognitive Extraction:** Evaluates an incoming chunk against prior candidate claims in a single structured model call, proposing claims, semantic relationship edges, entity quintuplets, and mutations.
 - **Explainable Evidence Citations:** Every extracted claim links directly to immutable character offset ranges in source chunks via authoritative `evidence` records.
 - **Multi-Stage Document Ingestion:** Handles plain text (fast-path <= `FAST_PATH_CHAR_LIMIT` = `CHUNK_SIZE` / 1200 chars), code/text files, and complex binary documents (PDF, DOCX, PPTX) via a Python layout parser and AST-aware chunking pipeline.
 - **Unified Multi-Tenant Scoping:** Every account is an org; organizations and their workspaces form strict isolation boundaries enforced by composite foreign keys in PostgreSQL.
@@ -66,15 +66,17 @@ flowchart TD
         RouteSplit --> CalcOffsets["calculateChunkOffsets()<br/>(Monotonic start/end char bounds)"]
         CalcOffsets --> PersistChunks["Persist chunks in DB<br/>(ingestion -> indexing)"]
 
-        ExtractorWorker --> QueryEmb["Generate Query Vector Embedding"]
+        ExtractorWorker --> Summary["Cache a read-only summary per ingestion"]
+        Summary --> NoiseGate["Score chunks with Jev and group qualifying chunks"]
+        NoiseGate --> QueryEmb["Pool unit chunk embeddings"]
         QueryEmb --> CandidateRetrieval["Retrieve Active Candidate Claims in the workspace<br/>(partial HNSW, cosine distance <=>)"]
-        CandidateRetrieval --> GeminiCall["Single Structured Gemini Call<br/>(gemini-2.5-flash with JSON schema)"]
-        GeminiCall --> PendingBuffer["Durable Write: status = 'pending_review'<br/>+ inline embedding & source metadata"]
+        CandidateRetrieval --> ConsolidationCall["One structured consolidation call per unit"]
+        ConsolidationCall --> PendingBuffer["Durable Write: status = 'pending_review'<br/>+ inline embedding & source metadata"]
         PendingBuffer --> MutationEngine["mutationEngine.ts (Atomic DB Transaction)"]
     end
 
     subgraph DBCommit ["Atomic Transaction Finalization"]
-        MutationEngine --> ApplyMutations["Evaluate mutations:<br/>delete/update -> superseded"]
+        MutationEngine --> ApplyMutations["Evaluate mutations:<br/>update -> superseded, retract -> retracted"]
         MutationEngine --> FlipActive["Flip pending_review -> active"]
         MutationEngine --> InsertEvidence["Insert evidence character offset ranges"]
         MutationEngine --> InsertGraph["Insert memory_relationships & entity_relationships"]
@@ -169,15 +171,17 @@ uploads/{orgId}/{workspaceId}/{ingestionId}/
 - **Persistence:** Batch inserts rows into `chunks` and moves the ingestion to `indexing` with `total_chunks` in one transaction.
 
 ### Stage 4: Cognitive Extraction & Mutation Engine (`apps/worker`)
+- **Ingestion context.** One summary call per uncached ingestion supplies read-only context for attribution. Jev scores individual chunks. The worker groups qualified chunks in units of up to four by default. Setting `DREAM_CONTEXT_TARGET_TOKENS` enables packing by estimated token volume, with an optional explicit chunk limit.
+- **Expiry.** Retrieval excludes claims as soon as they are due. A recurring BullMQ job marks them `expired` and closes active semantic and entity relationships every 15 minutes by default.
 - **Candidate Prior Retrieval:** Reuses each unit's pre-computed chunk embeddings (mean-pooled and L2-normalized across multi-chunk units) for `pgvector` HNSW cosine search (`<=>`, `hnsw.iterative_scan = 'relaxed_order'`) fused via RRF with ParadeDB BM25 (`|||`) and optional recent same-source claims (`hybrid` | `hybrid_recent`), excluding non-active and expired (`forget_after`) claims.
-- **Single Structured Call:** Prompts the configured Gemini consolidation model (`gemini-3.5-flash-lite` by default) once per extraction unit with candidate claims and `[chunk N]`-tagged unit text, constrained by a JSON Schema (`maxOutputTokens: 32768`). Proposes:
+- **Single structured call.** Each unit sends candidate claims and tagged chunks to the consolidation model (`gemini-3.5-flash-lite` by default). Summarisation and consolidation independently support Gemini, OpenAI and Anthropic. The structured response contains the following fields.
   - `claims`: Proposed memory claims with temporary IDs, a `claim_kind`, optional `occurredAt`/`forgetAfter`, and inline `evidence: [{ chunkIndex, excerpt }]`.
-  - `memoryRelationships`: Semantic edges (`EXTENDS`, `SUPPORTS`, `CONTRADICTS`, `DERIVES`, `MENTIONS`).
+  - `memoryRelationships`: Semantic edges (`CONTRADICTS`, `DERIVES`).
   - `entityRelationships`: Subject-predicate-object-context quintuplets with a `reason`.
-  - `mutations`: Proposed `update` (`replacementTempId`) or `delete` actions on superseded candidate claims (unchanged candidates omitted).
+  - `mutations`: Proposed `update` (`replacementTempId`) or `retract` actions on active candidate claims (unchanged candidates omitted).
 - **Pending Review Buffer:** Inserts new claims into `memory_claims` with `status = 'pending_review'`, their batched embeddings and the source's `metadata`.
 - **Sequential Per-Unit Commit (`db.transaction`):** Units commit sequentially so unit N+1 retrieves unit N's fresh claims. Inside each transaction:
-  1. Applies mutations: sets updated/deleted active claims of the workspace to `status = 'superseded'`.
+  1. Applies mutations: marks replaced claims `superseded` and withdrawn claims `retracted`. The model writes the complete replacement. The transaction validates selected `retainedEvidence` against the old version’s source spans before linking them to the replacement.
   2. Activates the unit's newly extracted claims by flipping `pending_review` to `active`.
   3. Links `UPDATES` edges for applied `update` mutations (`replacementTempId` -> `targetClaimId`).
   4. Inserts evidence citations linking active claims to the targeted chunk and character offsets.
