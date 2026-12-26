@@ -110,6 +110,8 @@ export const ingestions = pgTable(
     }),
 
     operation: ingestionOperationEnum("operation").notNull().default("create"),
+    memorySummary: text("memory_summary"),
+    memoryContentType: text("memory_content_type"),
     sourceType: sourceTypeEnum("source_type").notNull(),
     // Populated only when source_type = inline_text
     rawText: text("raw_text"),

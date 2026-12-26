@@ -80,6 +80,25 @@ export async function handleConsolidationJob(
       finalAttempt,
       config: deps.config,
     });
+    const analysis = summary.outcome?.analysis;
+    if (analysis) {
+      const usage = analysis.usage;
+      console.log("[ConsolidationConsumer] Source analysis", {
+        sourceId,
+        model: deps.config.summary.model,
+        calls: usage.length,
+        summaries: analysis.summaries.size,
+        preparationMs: analysis.preparationMs,
+        totalMs: Math.round(summary.outcome?.latencyMs ?? 0),
+        droppedClaims: summary.outcome?.units.reduce(
+          (n, u) => n + (u.droppedClaims ?? 0),
+          0,
+        ),
+        inputTokens: usage.reduce((n, u) => n + u.inputTokens, 0),
+        outputTokens: usage.reduce((n, u) => n + u.outputTokens, 0),
+        failedIngestions: analysis.failedIngestions,
+      });
+    }
     console.log(
       `[ConsolidationConsumer] Source ${sourceId}: claimed=${summary.claimed} filtered=${summary.filtered} units=${summary.units} committed=${summary.committedUnits}`,
     );

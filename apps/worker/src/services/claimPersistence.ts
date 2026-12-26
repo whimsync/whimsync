@@ -187,8 +187,33 @@ export async function fetchCandidateClaims(params: {
   const rows = await db
     .select(candidateColumns)
     .from(schema.memoryClaims)
-    .where(inArray(schema.memoryClaims.id, ids));
-  const byId = new Map(rows.map((r) => [r.id, r]));
+    .where(
+      and(
+        retrievable(params.workspaceId),
+        inArray(schema.memoryClaims.id, ids),
+      ),
+    );
+  const prior = await db
+    .select({ id: schema.evidence.claimId, excerpt: schema.evidence.excerpt })
+    .from(schema.evidence)
+    .innerJoin(schema.chunks, eq(schema.evidence.chunkId, schema.chunks.id))
+    .where(
+      and(
+        inArray(schema.evidence.claimId, ids),
+        eq(schema.chunks.workspaceId, params.workspaceId),
+        isNotNull(schema.evidence.startOffset),
+        isNotNull(schema.evidence.endOffset),
+      ),
+    )
+    .orderBy(asc(schema.evidence.createdAt), asc(schema.evidence.id));
+  const byId = new Map<string, CandidateClaim>(rows.map((r) => [r.id, r]));
+  for (const row of prior) {
+    const candidate = byId.get(row.id);
+    if (candidate) {
+      candidate.priorEvidence ??= [];
+      candidate.priorEvidence.push(row.excerpt);
+    }
+  }
   return ids.flatMap((id) => {
     const row = byId.get(id);
     return row ? [row] : [];

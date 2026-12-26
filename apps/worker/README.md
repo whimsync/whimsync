@@ -8,7 +8,7 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
 
 `apps/worker` offloads heavy and non-deterministic workloads from the API:
 1. **Chunking Pipeline:** Splits structured documents and raw text into granular chunks while computing exact character offsets.
-2. **Cognitive Extraction & Mutation Engine:** Performs single-call Gemini extraction, buffers pending claims, and commits atomic status transitions against candidate prior claims.
+2. **Cognitive Extraction & Mutation Engine:** Performs single-call structured extraction, buffers pending claims, and commits atomic status transitions against candidate prior claims.
 
 ---
 
@@ -36,11 +36,14 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
 - **Config:** `resolveDreamingConfig(process.env)` (`DREAM_*` env vars, see `.env.example`); whimsync-evals drives the same pipeline with per-run overrides.
 - **Workflow** (`cognitive/dreamRun.ts` around the pure `runDreamPipeline`):
   1. Atomically claims every `pending` chunk of the source (`ingestion_chunks.dream_status = queued`); chunks arriving meanwhile wait for the next run.
-  2. Step 4a (`noiseGate.ts`): scores batches of chunks (`chunks[]` + `rubrics`) with TypeSafe Jev; chunks below the threshold become `filtered` (score kept in `dream_score`). Fails open.
-  3. Step 4b (`contextPrep.ts`): groups kept chunks up to `maxGroupChunks` (`25`, without splitting on filtered gaps) and attaches a filtered predecessor as read-only context when `attachPrevChunk` is enabled.
+     For files and inline text alike, `prepareRun.ts` groups ordered memory spans by ingestion. One model request summarizes each uncached ingestion, preserving names, roles and relationships. The summary and optional content hint never select spans. `DREAM_SUMMARY_MODEL` defaults to `gemini-3.1-flash-lite`, `DREAM_SUMMARY_TIMEOUT_MS` to 90000. Disable with `DREAM_SUMMARY_ENABLED=false`.
+     Migrations 0012 and 0013 store `ingestions.memory_summary` and `ingestions.memory_content_type` together. The same call classifies by primary purpose, so filings use `organizational` and resumes use `personal_professional`. Retries reuse both fields. Older summaries without a recognized type use the shared rubric. Successful summaries are cached before filtering and combined into the source overview. Replace clears them. Provider errors including oversized inputs leave the ingestion unsummarized and all entries still go to Jev. Usage appears in `outcome.analysis.usage`.
+  2. Step 4a (`noiseGate.ts`) scores all entries with TypeSafe Jev and read-only context. Entries below the threshold become `filtered` (score kept in `dream_score`). Fails open.
+  3. Step 4b (`contextPrep.ts`): groups kept chunks up to `maxGroupChunks` (default `4`, without splitting on filtered gaps) and attaches the preceding chunk as read-only context when `attachPrevChunk` is enabled. Set `DREAM_CONTEXT_MAX_GROUP_CHUNKS` to `1`–`64` or `all` for one extraction per file or contiguous inline group. Set `DREAM_CONTEXT_TARGET_TOKENS` to pack by qualified text volume instead. Unless an explicit numeric chunk limit is also provided, the target replaces the four-chunk default. The worker estimates one token per three UTF-8 bytes including chunk labels. It starts a new unit before exceeding the target and sends a single oversized chunk intact. Summaries, previous context, prior claims and instructions add tokens beyond this estimate. Without a target, `all` can exceed provider limits.
   4. Step 4c (`claimPersistence.fetchCandidateClaims`): reuses unit chunk embeddings (mean-pooled + L2-normalized across multi-chunk units) for `pgvector` HNSW (`hnsw.iterative_scan = 'relaxed_order'`) fused via RRF with ParadeDB BM25 (`|||`) and optional latest source claims (`hybrid` | `hybrid_recent`), excluding non-active and expired (`forget_after`) claims.
-  5. Step 4d (`consolidator.ts`): one structured Gemini call per unit (`maxOutputTokens: 32768`; claims with `forgetAfter` and inline `chunkIndex` evidence, semantic edges, entities, and `update`/`delete` mutations via `replacementTempId`).
+  5. Step 4d (`consolidator.ts`): read-only summaries and hints inform attribution without entering retrieval or evidence. One structured model call per unit (`maxOutputTokens: 32768`; claims with `forgetAfter` and inline `chunkIndex` evidence, semantic edges, entities, and `update` with `replacementTempId` or whole-claim `retract`).
   6. Per unit (sequentially so unit N+1 retrieves unit N's fresh claims): writes `pending_review` claims, then `mutationEngine` commits in one transaction (supersede, flip to `active`, `UPDATES` edges, evidence offsets into the exact chunk, semantic edges, entities) and marks the unit's chunks `consolidated`.
+     Before persistence the worker removes claims without an exact nonblank excerpt in a selected raw span, exact duplicates within a unit and dependent edges or updates. Logs report preparation and total time plus dropped claims.
   7. Settles each ingestion's `dreaming_status`. A failed unit's chunks return to `pending` for the retry, or become `failed` on the last attempt.
 
 ### 3. Storage Sweep (`storageSweepConsumer.ts`)
@@ -57,7 +60,7 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
 | `DATABASE_URL` | PostgreSQL connection string | `postgres://whimsync:whimsync_dev_pass@localhost:5432/whimsync` |
 | `REDIS_URL` | Redis connection string for BullMQ | `redis://localhost:6379` |
 | `GEMINI_API_KEY` | Google Gemini API key | Required |
-| `LLM_MODEL` | Gemini model for structured extraction | `gemini-2.5-flash` |
+| `LLM_MODEL` | Fallback extraction model | `gemini-3.5-flash-lite` |
 | `MINIO_ENDPOINT` | MinIO host | `localhost` |
 | `MINIO_PORT` | MinIO port | `9000` |
 | `MINIO_USE_SSL` | MinIO SSL flag | `false` |
@@ -78,3 +81,27 @@ bun run dev
 # Run worker unit tests (chunkers, detectors, extractors)
 bun test
 ```
+
+### Claim lifecycle
+
+Run `bun run db:migrate` before restarting workers. Migration 0015 removes obsolete relationship rows and enum values. The repository migration runner rebuilds the partial indexes in the same transaction. Running the generated SQL alone skips these steps.
+
+New claims activate from pending review. The model returns the complete replacement for an update and selects still-valid verbatim spans from the targeted prior claim. Only unique matches within that predecessor's evidence can carry over. Stale targets or invalid selections roll back the unit. Retractions retain the reason and have no replacement.
+
+New semantic edges are limited to `CONTRADICTS` and `DERIVES`. The worker writes `UPDATES` for version history. Retirement closes active semantic and entity edges. Retrieval excludes due claims immediately. A separate recurring BullMQ job on the storage sweep queue archives due claims as `expired` every 15 minutes. Set `DREAM_EXPIRY_INTERVAL_MS=0` to disable this job. Archiving preserves source text, evidence and version history.
+
+### Choosing inference providers
+
+Each stage accepts `gemini` (the default), `openai` or `anthropic`. Set the stage model and corresponding API key together. The following example uses OpenAI Responses for summaries and Anthropic Messages for extraction. Supply `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` separately. Embeddings still use `GEMINI_API_KEY`.
+
+```dotenv
+DREAM_SUMMARY_PROVIDER=openai
+DREAM_SUMMARY_MODEL=gpt-6-luna
+DREAM_SUMMARY_REASONING=low
+DREAM_CONSOLIDATION_PROVIDER=anthropic
+DREAM_CONSOLIDATION_MODEL=claude-haiku-5-5
+DREAM_CONSOLIDATION_REASONING=medium
+DREAM_CONTEXT_TARGET_TOKENS=20000
+```
+
+Reasoning accepts `default` (omit the setting), `low`, `medium`, or `high` where supported. Only Gemini receives the temperature setting. A positive `DREAM_CONSOLIDATION_MAX_OUTPUT_TOKENS` is mandatory for Anthropic. For Gemini and OpenAI, zero omits this parameter and leaves the provider limit in effect. The benchmark used `gemini-helium`, low reasoning, zero output limit, no previous chunk and a 20,000-token packing target.

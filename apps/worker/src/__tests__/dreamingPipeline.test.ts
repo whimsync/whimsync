@@ -310,6 +310,37 @@ describe("context prep", () => {
     expect(disabled[1]?.prevContext).toBeNull();
   });
 
+  test("packs the same 74 qualified chunks at each configured size", () => {
+    const input = Array.from({ length: 75 }, (_, index) => ({
+      id: String(index),
+      index,
+      text: "entry",
+    }));
+    const decisions = input.map(({ id }) => ({
+      chunkId: id,
+      kept: id !== "16",
+      score: null,
+    }));
+    for (const [setting, sizes] of Object.entries({
+      "16": [16, 16, 16, 16, 10],
+      "32": [32, 32, 10],
+      all: [74],
+    })) {
+      const { context } = resolveDreamingConfig({
+        DREAM_CONTEXT_MAX_GROUP_CHUNKS: setting,
+      });
+      const units = buildExtractionUnits({ chunks: input, decisions }, context);
+      expect(units.map((u) => u.chunks.length)).toEqual(sizes);
+      expect(units.flatMap((u) => u.chunks)).toEqual(
+        input.filter((c) => c.id !== "16"),
+      );
+    }
+    expect(resolveDreamingConfig({}).context.maxGroupChunks).toBe(4);
+    expect(() =>
+      resolveDreamingConfig({ DREAM_CONTEXT_MAX_GROUP_CHUNKS: "65" }),
+    ).toThrow();
+  });
+
   test("does not split on filtered chunks and batches up to maxGroupChunks", () => {
     const gapDecisions = [
       { chunkId: "a", score: 0.9, kept: true },
@@ -503,7 +534,7 @@ describe("evidence and jev client", () => {
     });
   });
 
-  test("validateMutations rejects out-of-candidate, missing-replacement, delete-with-replacement, and duplicate targets", () => {
+  test("validateMutations rejects out-of-candidate, missing-replacement, retract-with-replacement, and duplicate targets", () => {
     const { valid, rejected } = validateMutations(
       [
         {
@@ -520,13 +551,13 @@ describe("evidence and jev client", () => {
         },
         {
           targetClaimId: "cand-3",
-          action: "delete",
+          action: "retract",
           replacementTempId: "c1",
-          reason: "delete with replacement",
+          reason: "retract with replacement",
         },
         {
           targetClaimId: "unknown",
-          action: "delete",
+          action: "retract",
           replacementTempId: null,
           reason: "not a candidate",
         },
@@ -538,7 +569,7 @@ describe("evidence and jev client", () => {
         },
         {
           targetClaimId: "cand-dup",
-          action: "delete",
+          action: "retract",
           replacementTempId: null,
           reason: "dup 2",
         },
@@ -762,7 +793,9 @@ describe("pipeline", () => {
     let calls = 0;
     const outcome = await runDreamPipeline(
       { chunks: chunks.filter((c) => c.id !== "c") },
-      DEFAULT_DREAMING_CONFIG,
+      mergeDreamingConfig(DEFAULT_DREAMING_CONFIG, {
+        summary: { enabled: false },
+      }),
       {
         jev: fakeJev,
         retrieve: async () => [],
@@ -778,14 +811,20 @@ describe("pipeline", () => {
 
   test("passes prev context to the extractor", async () => {
     const seen: unknown[] = [];
-    await runDreamPipeline({ chunks }, DEFAULT_DREAMING_CONFIG, {
-      jev: fakeJev,
-      retrieve: async () => [],
-      extract: async (_text, _c, options) => {
-        seen.push(options);
-        return emptyResult;
+    await runDreamPipeline(
+      { chunks },
+      mergeDreamingConfig(DEFAULT_DREAMING_CONFIG, {
+        summary: { enabled: false },
+      }),
+      {
+        jev: fakeJev,
+        retrieve: async () => [],
+        extract: async (_text, _c, options) => {
+          seen.push(options);
+          return emptyResult;
+        },
       },
-    });
+    );
     expect(seen[0]).toMatchObject({
       prevContext: chunks[1]?.text,
     });

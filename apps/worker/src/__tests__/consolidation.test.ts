@@ -38,6 +38,7 @@ import {
 } from "./testUtils";
 
 const CONFIG: DreamingConfig = mergeDreamingConfig(DEFAULT_DREAMING_CONFIG, {
+  summary: { enabled: false },
   retrieval: { strategy: "hybrid_recent", topK: 5, recentK: 2 },
 });
 
@@ -97,6 +98,7 @@ async function seedPendingChunks(
   scope: WorkerTestScope,
   texts: string[],
   withEmbeddings = true,
+  file = false,
 ): Promise<{ ingestionId: string; chunkIds: string[] }> {
   return db.transaction(async (tx) => {
     const [ingestion] = await tx
@@ -105,8 +107,9 @@ async function seedPendingChunks(
         orgId: scope.orgId,
         workspaceId: scope.workspaceId,
         sourceId: scope.sourceId,
-        sourceType: "inline_text",
-        rawText: texts.join("\n"),
+        sourceType: file ? "binary_document" : "inline_text",
+        rawStorageKey: file ? crypto.randomUUID() : null,
+        rawText: file ? null : texts.join("\n"),
         status: "completed",
         totalChunks: texts.length,
         processedChunks: texts.length,
@@ -175,6 +178,116 @@ describe("Consolidation run (`runConsolidation`)", () => {
 
   afterAll(async () => {
     await cleanupWorkerScopes([scope]);
+  });
+
+  test("file appends retain independent summaries and only cited claims become active", async () => {
+    const local = await seedWorkerScope();
+    try {
+      const config = mergeDreamingConfig(CONFIG, {
+        summary: { enabled: true },
+        retrieval: { topK: 0 },
+      });
+      for (const title of ["Study", "Ledger"]) {
+        const { ingestionId } = await seedPendingChunks(
+          local,
+          [QUESTION, DECISION],
+          true,
+          true,
+        );
+        const run = await runConsolidation(
+          { ...local, mode: "instant", ingestionId },
+          {
+            config,
+            finalAttempt: true,
+            deps: {
+              summarize: async () => ({
+                summary: title,
+                contentType:
+                  title === "Study"
+                    ? "academic_research"
+                    : "technical_documentation",
+              }),
+              jev: async (req) => ({
+                ...(await fakeJev(req)),
+                answers: {
+                  chunk_0: 0.1,
+                  chunk_1: title === "Study" ? 0.1 : 0.95,
+                },
+              }),
+              extract: async () => decisionResult(),
+            },
+          },
+        );
+        expect(run.filtered).toBe(title === "Study" ? 2 : 1);
+        const [row] = await db
+          .select()
+          .from(schema.ingestions)
+          .where(eq(schema.ingestions.id, ingestionId));
+        expect(row.memorySummary).toBe(title);
+        expect(row.memoryContentType).toBe(
+          title === "Study" ? "academic_research" : "technical_documentation",
+        );
+      }
+      const [source] = await db
+        .select()
+        .from(schema.sources)
+        .where(eq(schema.sources.id, local.sourceId));
+      expect(source.summary).toBe("Study\n\nLedger");
+      const stored = await db
+        .select()
+        .from(schema.memoryClaims)
+        .where(eq(schema.memoryClaims.sourceId, local.sourceId));
+      expect(stored).toHaveLength(1);
+      expect(stored[0].content).toContain("PostgreSQL");
+    } finally {
+      await cleanupWorkerScopes([local]);
+    }
+  });
+
+  test("rolls summaries across filtered runs and preserves a concurrent replacement", async () => {
+    const local = await seedWorkerScope();
+    try {
+      const config = mergeDreamingConfig(CONFIG, {
+        summary: { enabled: true },
+      });
+      for (const [after, expected] of [
+        ["Ledger", "Ledger"],
+        ["Ledger project", "Ledger\n\nLedger project"],
+        ["Stale", null],
+      ] as const) {
+        const { ingestionId } = await seedPendingChunks(local, [NOISE]);
+        const result = await runConsolidation(
+          { ...local, mode: "instant", ingestionId },
+          {
+            config,
+            finalAttempt: true,
+            deps: {
+              jev: fakeJev,
+              summarize: async () => {
+                if (after === "Stale")
+                  await db
+                    .update(schema.sources)
+                    .set({ summary: null })
+                    .where(eq(schema.sources.id, local.sourceId));
+                return {
+                  summary: after,
+                  contentType: "conversation",
+                };
+              },
+            },
+          },
+        );
+        expect(result.outcome?.analysis.failedIngestions).toBe(0);
+        expect(result.filtered).toBe(1);
+        const [row] = await db
+          .select({ summary: schema.sources.summary })
+          .from(schema.sources)
+          .where(eq(schema.sources.id, local.sourceId));
+        expect(row.summary).toBe(expected);
+      }
+    } finally {
+      await cleanupWorkerScopes([local]);
+    }
   });
 
   test("filters noise, reuses chunk embeddings, consolidates and settles dreaming", async () => {
@@ -356,19 +469,18 @@ describe("Consolidation run (`runConsolidation`)", () => {
     const hallucinatedEdge = {
       sourceTempId: claim.tempId,
       targetIdOrTempId: crypto.randomUUID(),
-      relation: "SUPPORTS" as const,
+      relation: "DERIVES" as const,
       reason: "points at a claim that was never stored",
     };
-    await expect(
-      runConsolidation(
-        { ...scope, mode: "instant" },
-        {
-          finalAttempt: false,
-          config: CONFIG,
-          deps: extractWith([hallucinatedEdge]),
-        },
-      ),
-    ).rejects.toThrow();
+    const failure = await runConsolidation(
+      { ...scope, mode: "instant" },
+      {
+        finalAttempt: false,
+        config: CONFIG,
+        deps: extractWith([hallucinatedEdge]),
+      },
+    ).catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(Error);
     expect(await sourceClaims()).toEqual([]);
     expect((await chunkRows(chunkIds))[0]?.dreamStatus).toBe("pending");
 

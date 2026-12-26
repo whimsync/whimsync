@@ -69,7 +69,11 @@ export type CreateMemoryInput = z.infer<typeof CreateMemorySchema>;
 
 const SingleFileSchema = z
   .instanceof(File, { message: "Must be a valid file" })
-  .refine((file) => file.size > 0, { message: "File is empty" })
+  .refine((file) => file.size > 0, { message: "File is empty", abort: true })
+  .refine((file) => !!file.name, {
+    message: "File name is missing",
+    abort: true,
+  })
   .refine((file) => file.size <= MAX_FILE_SIZE_BYTES, {
     message: `Each file must be under ${MAX_FILE_SIZE_BYTES / (1024 * 1024)}MB`,
   })

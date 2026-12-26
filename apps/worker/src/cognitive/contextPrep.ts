@@ -27,6 +27,9 @@ export function buildExtractionUnits(
   const sorted = [...input.chunks].sort((a, b) => a.index - b.index);
   const units: ExtractionUnit[] = [];
 
+  // Approximate qualified text only, including chunk labels. Keep oversized spans intact.
+  const encoder = new TextEncoder();
+  let tokens = 0;
   let current: DreamChunk[] = [];
   let prevContext: DreamChunk | null = null;
 
@@ -52,6 +55,7 @@ export function buildExtractionUnits(
     if (current.length) {
       units.push({ chunks: current, prevContext: withPreceding() });
     }
+    tokens = 0;
     current = [];
     prevContext = null;
   };
@@ -60,13 +64,29 @@ export function buildExtractionUnits(
     if (kept.get(chunk.id) === false) {
       return;
     }
-    if (current.length >= context.maxGroupChunks) {
+    const next = context.targetTokens
+      ? Math.ceil(
+          encoder.encode(`[chunk ${chunk.index}]\n${chunk.text}\n\n`).length /
+            3,
+        )
+      : 0;
+    if (
+      current.length &&
+      context.targetTokens &&
+      tokens + next > context.targetTokens
+    )
+      flush();
+    if (
+      context.maxGroupChunks !== "all" &&
+      current.length >= context.maxGroupChunks
+    ) {
       flush();
     }
     if (!current.length) {
       const before = sorted[i - 1];
       prevContext = context.attachPrevChunk && before ? before : null;
     }
+    tokens += next;
     current.push(chunk);
   });
   flush();

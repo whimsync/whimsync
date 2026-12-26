@@ -1,0 +1,164 @@
+import { expect, test } from "bun:test";
+import { resolveDreamingConfig } from "@whimsync/core";
+import { prepareRun } from "../cognitive/prepareRun";
+import { buildCognitiveExtractionPrompt } from "../prompts/prompts";
+import type { JevCaller } from "../services/jevClient";
+
+const config = resolveDreamingConfig({});
+const chunks = Array.from({ length: 807 }, (_, index) => ({
+  id: String(index),
+  index,
+  text: `entry ${index}`,
+  ingestionId: "file",
+}));
+const jev: JevCaller = async ({ questions }) => ({
+  model: "test",
+  answers: Object.fromEntries(Object.keys(questions).map((k) => [k, 0.9])),
+  inputTokens: 1,
+  outputTokens: 1,
+});
+
+test("one full summary before Jev for 807 file spans, with no model-selected indices", async () => {
+  const seen: string[] = [];
+  let scores = 0;
+  const run = await prepareRun(
+    {
+      chunks: [...chunks].reverse(),
+      inlineIds: new Set(),
+      save: async (updates) => {
+        seen.push(updates.get("file")?.summary ?? "");
+      },
+    },
+    config,
+    {
+      summarize: async (text, cfg, usage) => {
+        seen.push(text);
+        usage({
+          model: cfg.model,
+          inputTokens: 123,
+          outputTokens: 10,
+          calls: 1,
+        });
+        return {
+          summary: "Acme and Ada",
+          contentType: "organizational",
+          topics: [],
+        };
+      },
+      jev: async (req) => {
+        if (seen.length !== 2) throw Error("not saved");
+        scores += Object.keys(req.questions).length;
+        return jev(req);
+      },
+    },
+  );
+  expect(seen).toEqual([
+    chunks.map((c) => c.text).join("\n\n"),
+    "Acme and Ada",
+  ]);
+  expect(scores).toBe(807);
+  expect(run.filter.decisions.filter((d) => d.kept)).toHaveLength(807);
+  expect(run.analysis.usage[0]?.model).toBe("gemini-3.1-flash-lite");
+  const context = run.units[0].chunks[0].context;
+  if (!context) throw Error("Missing summary");
+  expect(
+    buildCognitiveExtractionPrompt("original", [], {
+      sourceContexts: [{ index: 0, ...context }],
+    }),
+  ).toContain("Acme and Ada");
+});
+
+test("inline and file ingestions each get one independent call and cached retries get none", async () => {
+  const input = {
+    chunks: chunks
+      .slice(0, 3)
+      .map((c, index) => ({ ...c, ingestionId: String(index) })),
+    inlineIds: new Set(["0", "1"]),
+  };
+  const seen: string[] = [];
+  const summarize = async (text: string) => {
+    seen.push(text);
+    return {
+      summary: text,
+      contentType: text === "entry 2" ? "organizational" : "conversation",
+    };
+  };
+  const first = await prepareRun(input, config, { summarize, jev });
+  const retry = await prepareRun(
+    { ...input, cached: first.analysis.summaries },
+    config,
+    { summarize, jev },
+  );
+  expect(seen).toEqual(["entry 0", "entry 1", "entry 2"]);
+  expect(retry.units[0].chunks[1].context?.summary).toBe("entry 0\n\nentry 1");
+  expect(retry.units[1].chunks[0].context).toEqual({
+    summary: "entry 2",
+    contentType: "organizational",
+  });
+  expect(retry.ingestions).toEqual(first.ingestions);
+  expect(retry.analysis.summaries.size).toBe(0);
+});
+
+test("legacy summaries reuse the text without guessing a guide", async () => {
+  const result = await prepareRun(
+    {
+      chunks: chunks.slice(0, 1),
+      cached: new Map([["file", { summary: "Earlier summary" }]]),
+    },
+    config,
+    {
+      jev,
+      summarize: async () => {
+        throw Error("unexpected summary call");
+      },
+    },
+  );
+  expect(result.analysis.failedIngestions).toBe(0);
+  expect(result.units[0].chunks[0].context).toEqual({
+    summary: "Earlier summary",
+  });
+  expect(result.ingestions[0].contentType).toBe("unknown");
+});
+
+test.skipIf(process.env.RUN_SUMMARY_EVAL !== "1")(
+  "classifies synthetic documents by primary purpose",
+  async () => {
+    for (const [expected, text] of [
+      [
+        "organizational",
+        "Arbor Inc. Form 10-K. Annual report FY2025. Total revenue rose 8% to $19 million. Directors and executive officers: Mira Lee, CEO since 2020, previously an engineer at Pine. Exhibit 19: Officers must pre-clear transactions. Signed by Mira Lee.",
+      ],
+      [
+        "personal_professional",
+        "Mira Lee | mira@example.org | Professional summary: Software engineer. Skills: Rust, Go. Experience: Arbor Inc., 2020-present. Built a reporting service for annual filings.",
+      ],
+      [
+        "academic_research",
+        "Reaction kinetics of compound X. Mira Lee, Arbor University. Abstract: We studied reaction rates at three temperatures. Methods: We measured absorbance. Results: The rate doubled. Correspondence: mira@example.org.",
+      ],
+    ]) {
+      const result = await prepareRun(
+        { chunks: [{ id: "sample", index: 0, text }] },
+        resolveDreamingConfig(),
+        { jev },
+      );
+      expect(result.ingestions[0].contentType).toBe(expected);
+    }
+  },
+  90000,
+);
+
+test("oversized input never triggers extra calls or suppresses Jev", async () => {
+  let calls = 0;
+  const result = await prepareRun({ chunks }, config, {
+    summarize: async () => {
+      calls++;
+      throw Error("too large");
+    },
+    jev,
+  });
+  expect(calls).toBe(1);
+  expect(result.analysis.failedIngestions).toBe(1);
+  expect(result.analysis.summaries.size).toBe(0);
+  expect(result.filter.decisions).toHaveLength(807);
+});

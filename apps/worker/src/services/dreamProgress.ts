@@ -26,6 +26,7 @@ export interface ClaimedSpan {
   id: string;
   chunkId: string;
   ingestionId: string;
+  sourceType: typeof schema.ingestions.$inferSelect.sourceType;
   chunkIndex: number;
   /** Where `text` starts within `chunks.raw_text`. */
   startOffset: number;
@@ -133,6 +134,7 @@ export async function claimPendingSpans(
         id: spans.id,
         chunkId: spans.chunkId,
         ingestionId: spans.ingestionId,
+        sourceType: schema.ingestions.sourceType,
         chunkIndex: schema.chunks.chunkIndex,
         startOffset: spans.chunkStartOffset,
         endOffset: spans.chunkEndOffset,

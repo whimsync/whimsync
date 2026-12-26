@@ -12,6 +12,8 @@ export interface CandidateClaim {
   content: string;
   kind: ClaimKind;
   recordedAt: Date;
+  /** Verbatim support for this version, available only for selective carry-forward. */
+  priorEvidence?: string[];
 }
 
 /**
@@ -45,7 +47,7 @@ export const ProposedClaimSchema = z.object({
   content: z
     .string()
     .describe(
-      "The complete, self-contained memory claim extracted from the episode, including any stated rationale, cause, constraint, or explicitly replaced option (do not leave those details only in entityRelationships.reason).",
+      "The complete, self-contained claim with its supported rationale and constraints. For a replacement, restate all still-valid facts from its target and the resulting state. Omit correction history and obsolete values.",
     ),
   kind: z
     .enum(CLAIM_KINDS)
@@ -95,9 +97,9 @@ export const ProposedMemoryRelationshipSchema = z.object({
       "The UUID (`targetClaimId`) of an existing candidate claim or the `tempId` of another newly proposed claim acting as the target.",
     ),
   relation: z
-    .enum(["EXTENDS", "SUPPORTS", "CONTRADICTS", "DERIVES", "MENTIONS"])
+    .enum(["CONTRADICTS", "DERIVES"])
     .describe(
-      "Semantic relationship from source to target (do not emit 'UPDATES'; use 'mutations' for updates).",
+      "CONTRADICTS for unresolved conflicting accounts. DERIVES when the source follows directly from the target. Version links are automatic.",
     ),
   reason: z
     .string()
@@ -154,9 +156,15 @@ export const ProposedMutationSchema = z.object({
       "The database UUID of the existing candidate claim from the prompt.",
     ),
   action: z
-    .enum(["update", "delete"])
+    .enum(["update", "retract"])
     .describe(
-      "Mutation action: 'update' supersedes targetClaimId with a claim in `claims`; 'delete' invalidates targetClaimId with no replacement.",
+      "Mutation action: 'update' supersedes targetClaimId with a claim in `claims`; 'retract' invalidates targetClaimId with no replacement.",
+    ),
+  retainedEvidence: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "For an update, exact contiguous excerpts from this target's priorEvidence still supporting unchanged facts. Exclude obsolete portions. Otherwise [].",
     ),
   replacementTempId: z
     .string()
@@ -168,7 +176,7 @@ export const ProposedMutationSchema = z.object({
   reason: z
     .string()
     .describe(
-      "Justification for why this candidate claim should be updated or deleted.",
+      "Explain the change or retraction here. Keep correction history out of the replacement content.",
     ),
 });
 export type ProposedMutation = z.infer<typeof ProposedMutationSchema>;
@@ -201,7 +209,7 @@ export const CognitiveExtractionResultSchema = z.object({
   mutations: z
     .array(ProposedMutationSchema)
     .describe(
-      "Only candidate prior claims that are updated or deleted; omit unchanged candidates.",
+      "Only candidate prior claims that are updated or retracted; omit unchanged candidates.",
     ),
 });
 export type CognitiveExtractionResult = z.infer<
