@@ -4,6 +4,16 @@ import { retrievableClaims } from "./claimSearch";
 
 /** One search result: a memory claim or a chunk of source text. */
 export interface SearchResult {
+  related?: Array<
+    Pick<SearchResult, "id" | "sourceId" | "content" | "occurredAt"> & {
+      relation:
+        | typeof schema.memoryRelationships.$inferSelect.relation
+        | "EVIDENCE";
+      direction: "incoming" | "outgoing";
+      status: "active" | "expired";
+      forgetAfter: Date | null;
+    }
+  >;
   type: "claim" | "chunk";
   id: string;
   sourceId: string;
@@ -15,6 +25,8 @@ export interface SearchResult {
   similarity: number | null;
   metadata: Record<string, unknown>;
   occurredAt: Date | null;
+  /** Present on claims when expired results were requested. */
+  temporal?: { status: "active" | "expired"; forgetAfter: Date | null };
   createdAt: Date;
   /** Some, but not all, claims taken from this chunk are out of date. */
   hasOutdatedFacts: boolean;
@@ -58,6 +70,7 @@ const toSimilarity = (distance: number | null) =>
 export async function loadClaims(params: {
   workspaceId: string;
   ids: string[];
+  includeExpired?: boolean;
   queryEmbedding: number[] | null;
   knownDistances?: Map<string, number>;
 }): Promise<LoadedRow[]> {
@@ -78,14 +91,33 @@ export async function loadClaims(params: {
       ),
       metadata: c.metadata,
       occurredAt: c.occurredAt,
+      ...(params.includeExpired
+        ? {
+            effectiveStatus: sql<
+              "active" | "expired"
+            >`case when ${c.status} = 'expired' or ${c.forgetAfter} <= now() then 'expired' else 'active' end`,
+            forgetAfter: c.forgetAfter,
+          }
+        : {}),
       createdAt: c.recordedAt,
     })
     .from(c)
     .innerJoin(schema.sources, eq(schema.sources.id, c.sourceId))
     .where(
-      and(retrievableClaims(params.workspaceId), inArray(c.id, params.ids)),
+      and(
+        retrievableClaims(params.workspaceId, params.includeExpired),
+        inArray(c.id, params.ids),
+      ),
     );
-  return rows.map(({ distance, ...row }) => ({
+  return rows.map(({ distance, effectiveStatus, forgetAfter, ...row }) => ({
+    ...(effectiveStatus
+      ? {
+          temporal: {
+            status: effectiveStatus,
+            forgetAfter: forgetAfter ?? null,
+          },
+        }
+      : {}),
     type: "claim",
     ...row,
     similarity: toSimilarity(params.knownDistances?.get(row.id) ?? distance),

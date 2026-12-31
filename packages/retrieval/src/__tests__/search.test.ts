@@ -126,7 +126,7 @@ describe("searchMemories", () => {
     const chunk = await ws.addChunk("Unrelated words", 0.95);
     const weak = await ws.addClaim("Nothing alike", 0.1);
 
-    const { results, degraded } = await ws.search();
+    const { results, degraded } = await ws.search({ ranking: "rrf" });
     expect(degraded).toBe(false);
     // The claim is second by vector but also matches the keyword
     expect(results.map((r) => r.id)).toEqual([claim, chunk, weak]);
@@ -184,6 +184,19 @@ describe("searchMemories", () => {
 
     const { results } = await ws.search();
     expect(results.map((r) => r.id)).toEqual([live]);
+    const historical = await ws.search({ filters: { includeExpired: true } });
+    expect(historical.results.map((r) => r.content).sort()).toEqual([
+      "zebra expired",
+      "zebra for now",
+      "zebra past its time",
+    ]);
+    expect(historical.results.find((r) => r.id === live)?.temporal).toEqual({
+      status: "active",
+      forgetAfter: future,
+    });
+    expect(
+      historical.results.filter((r) => r.temporal?.status === "expired"),
+    ).toHaveLength(2);
   });
 
   test("filters by source and by exact metadata, for claims and chunks", async () => {
@@ -233,6 +246,27 @@ describe("searchMemories", () => {
     expect(results.map((r) => r.id)).toEqual([near]);
   });
 
+  test("history keyword fallback respects the active-only BM25 index", async () => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const ws = await seedWorkspace();
+      const due = await ws.addClaim("zebra due", null, { forgetAfter: past });
+      await ws.addClaim("zebra archived", 1, { status: "expired" });
+      const { results, degraded } = await ws.search(
+        { filters: { includeExpired: true } },
+        embedFails,
+      );
+      expect(degraded).toBe(true);
+      expect(results.map((r) => r.id)).toEqual([due]);
+      expect(results[0].temporal).toEqual({
+        status: "expired",
+        forgetAfter: past,
+      });
+      expect((await ws.search({}, embedFails)).results).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
   test("falls back to keywords when embedding fails", async () => {
     const log = spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -394,5 +428,62 @@ describe("outdated facts in chunks", () => {
       .set({ status: "superseded" })
       .where(eq(schema.memoryClaims.id, claim));
     expect(await load()).toHaveLength(0);
+  });
+});
+
+test("cosine-first ordering and optional allocation", async () => {
+  const ws = await seedWorkspace();
+  const exact = await ws.addClaim("zebra", 0.8);
+  const near = await ws.addChunk("alternate", 0.82);
+  await ws.addChunk("alternate two", 0.81);
+  expect((await ws.search({ limit: 1 })).results[0].id).toBe(exact);
+  expect((await ws.search({ limit: 1, ranking: "cosine" })).results[0].id).toBe(
+    near,
+  );
+  expect(
+    (
+      await ws.search({
+        limit: 2,
+        ranking: "cosine",
+        allocation: { claims: 1, chunks: 1 },
+      })
+    ).results.map((x) => x.id),
+  ).toEqual([exact, near]);
+});
+test("bounded links honor source, state, direction and evidence", async () => {
+  const ws = await seedWorkspace();
+  const seed = await ws.addClaim("zebra", 1);
+  const child = await ws.addClaim("more", 0.55);
+  const expired = await ws.addClaim("old", 0.85, { status: "superseded" });
+  const outside = await ws.addClaim("elsewhere", 0.8, {
+    sourceId: await ws.addSource({}, "other"),
+  });
+  const chunk = await ws.addChunk("detail", 0.95);
+  await ws.cite(child, chunk);
+  await db.insert(schema.memoryRelationships).values(
+    [child, expired, outside].map((id) => ({
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: id,
+      targetClaimId: seed,
+      relation: "DERIVES" as const,
+    })),
+  );
+  const opts = { limit: 2, filters: { sourceIds: [ws.sourceId] } };
+  const normal = await ws.search(opts);
+  expect(normal.results[0].related).toBeUndefined();
+  const { results } = await ws.search({ ...opts, relatedLimit: 3 });
+  expect(results.flatMap((x) => x.related ?? [])).toMatchObject([
+    { id: child, direction: "incoming", relation: "DERIVES" },
+  ]);
+  const cited = await ws.search({
+    ...opts,
+    limit: 1,
+    allocation: { claims: 0, chunks: 1 },
+    relatedLimit: 1,
+  });
+  expect(cited.results[0].related?.[0]).toMatchObject({
+    id: child,
+    relation: "EVIDENCE",
   });
 });

@@ -3,6 +3,7 @@ import {
   db,
   eq,
   gt,
+  inArray,
   isNotNull,
   isNull,
   or,
@@ -14,10 +15,15 @@ import { bm25QueryText } from "./ranking";
 import { type VectorHit, withIterativeScan } from "./vectorScan";
 
 /**
- * Retrievable claims of the workspace: active and not past `forget_after`.
+ * By default, only active claims not past `forget_after`.
  * `status = 'active'` also matches the partial HNSW and BM25 indexes.
  */
-export function retrievableClaims(workspaceId: string) {
+export function retrievableClaims(workspaceId: string, includeExpired = false) {
+  if (includeExpired)
+    return and(
+      eq(schema.memoryClaims.workspaceId, workspaceId),
+      inArray(schema.memoryClaims.status, ["active", "expired"]),
+    );
   return and(
     eq(schema.memoryClaims.workspaceId, workspaceId),
     eq(schema.memoryClaims.status, "active"),
@@ -29,7 +35,7 @@ export function retrievableClaims(workspaceId: string) {
 }
 
 /**
- * Nearest active claims with their cosine distance. Repeats the partial HNSW
+ * Nearest eligible claims with their cosine distance. Repeats the partial HNSW
  * predicate and orders by the bare `<=>` expression so the index serves it.
  */
 export async function claimVectorHits(params: {
@@ -46,7 +52,7 @@ export async function claimVectorHits(params: {
       .from(schema.memoryClaims)
       .where(
         and(
-          retrievableClaims(params.workspaceId),
+          retrievableClaims(params.workspaceId, params.filters?.includeExpired),
           isNotNull(schema.memoryClaims.embedding),
           ...claimFilterConditions(params.filters),
         ),
@@ -63,7 +69,7 @@ export async function vectorCandidateIds(
   return (await claimVectorHits(params)).map((hit) => hit.id);
 }
 
-/** Active claims ranked by ParadeDB BM25 (`|||`) over `content`. */
+/** Eligible claims ranked by ParadeDB BM25 (`|||`) over `content`. */
 export async function bm25CandidateIds(params: {
   workspaceId: string;
   queryText: string;
@@ -79,7 +85,13 @@ export async function bm25CandidateIds(params: {
     .from(schema.memoryClaims)
     .where(
       and(
-        retrievableClaims(params.workspaceId),
+        // The partial ParadeDB index covers active rows only. Archived rows enter via vectors.
+        params.filters?.includeExpired
+          ? and(
+              eq(schema.memoryClaims.workspaceId, params.workspaceId),
+              eq(schema.memoryClaims.status, "active"),
+            )
+          : retrievableClaims(params.workspaceId),
         sql`${schema.memoryClaims.content} ||| ${query}`,
         ...claimFilterConditions(params.filters),
       ),

@@ -2,7 +2,9 @@ import { chunkBm25Ids, chunkVectorHits } from "./chunkSearch";
 import { bm25CandidateIds, claimVectorHits } from "./claimSearch";
 import type { SearchFilters } from "./filters";
 import { reciprocalRankScores, searchQueryText } from "./ranking";
+import { attachRelated } from "./related";
 import { loadChunks, loadClaims, type SearchResult } from "./results";
+import { scoreCandidates } from "./score";
 import type { VectorHit } from "./vectorScan";
 
 /** Rows each of the four searches returns before fusion. */
@@ -23,6 +25,9 @@ export interface SearchCandidates {
 export interface SearchParams {
   workspaceId: string;
   query: string;
+  ranking?: "hybrid" | "cosine" | "rrf";
+  allocation?: { claims: number; chunks: number };
+  relatedLimit?: number;
   limit: number;
   filters?: SearchFilters;
   /**
@@ -108,6 +113,8 @@ export async function loadRanked(
   scores: Map<string, number>,
   params: Omit<SearchParams, "query" | "filters"> & {
     queryEmbedding: number[] | null;
+    includeExpired?: boolean;
+    tieScores?: Map<string, number>;
     /** Precomputed cosine distances keyed by `claim:<id>` / `chunk:<id>`. */
     knownDistances?: Map<string, number>;
   },
@@ -153,6 +160,7 @@ export async function loadRanked(
           queryEmbedding,
           ids: claimIds,
           knownDistances: claimDistances,
+          includeExpired: params.includeExpired,
         }),
         loadChunks({
           workspaceId,
@@ -177,6 +185,8 @@ export async function loadRanked(
       .sort(
         (a, b) =>
           b.score - a.score ||
+          (params.tieScores?.get(`${b.type}:${b.id}`) ?? 0) -
+            (params.tieScores?.get(`${a.type}:${a.id}`) ?? 0) ||
           (b.similarity ?? 0) - (a.similarity ?? 0) ||
           Number(a.type === "chunk") - Number(b.type === "chunk") ||
           // Keeps the order stable between identical requests
@@ -241,12 +251,53 @@ export async function searchMemories(
     throw new SearchUnavailableError("The query could not be embedded");
   }
 
-  const results = await loadRanked(fuseCandidates(candidates), {
+  const knownDistances = vectorDistances(candidates);
+  const rrf = fuseCandidates(candidates);
+  const scores =
+    !queryEmbedding || params.ranking === "rrf"
+      ? rrf
+      : await scoreCandidates(
+          candidates,
+          knownDistances,
+          workspaceId,
+          queryEmbedding,
+          params.ranking !== "cosine",
+        );
+  const options = {
+    tieScores: rrf,
     workspaceId,
     limit,
     minSimilarity,
     queryEmbedding,
-    knownDistances: vectorDistances(candidates),
-  });
+    knownDistances,
+    includeExpired: filters?.includeExpired,
+  };
+  const allocation = params.allocation;
+  if (
+    allocation &&
+    (allocation.claims + allocation.chunks !== limit ||
+      ![allocation.claims, allocation.chunks].every(
+        (x) => Number.isInteger(x) && x >= 0,
+      ))
+  )
+    throw new RangeError("Invalid allocation");
+  const results = allocation
+    ? (
+        await Promise.all(
+          (["claim", "chunk"] as const).map((type) =>
+            loadRanked(
+              new Map(
+                [...scores].filter(([key]) => key.startsWith(`${type}:`)),
+              ),
+              {
+                ...options,
+                limit: type === "claim" ? allocation.claims : allocation.chunks,
+              },
+            ),
+          ),
+        )
+      ).flat()
+    : await loadRanked(scores, options);
+  await attachRelated(results, params, queryEmbedding);
   return { results, degraded: queryEmbedding === null };
 }

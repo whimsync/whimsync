@@ -11,6 +11,8 @@ import {
 
 /** Optional request filters. A row must match all of them. */
 export interface SearchFilters {
+  /** Search only. Includes retained claims past their useful lifetime. */
+  includeExpired?: boolean;
   sourceIds?: string[];
   /** Top-level metadata keys and the exact values they must have. */
   metadata?: Record<string, unknown>;

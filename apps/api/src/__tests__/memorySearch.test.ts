@@ -106,6 +106,24 @@ afterAll(async () => {
 });
 
 describe("Memory search (`POST /v1/memories/search`)", () => {
+  test("reports claim lifetime only on explicit history requests", async () => {
+    const res = await search({
+      ...valid,
+      sourceIds: [sourceId],
+      filters: { includeExpired: true },
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.data.results).toHaveLength(2);
+    expect(
+      res.json.data.results.find((r: Json) => r.type === "claim").temporal,
+    ).toEqual({ status: "active", forgetAfter: null });
+    expect(
+      res.json.data.results.find((r: Json) => r.type === "chunk").temporal,
+    ).toBeUndefined();
+    expect(
+      (await search({ ...valid, filters: { includeExpired: "true" } })).status,
+    ).toBe(400);
+  });
   test("returns ranked claims and chunks of the workspace only", async () => {
     const { status, json } = await search(valid);
     expect(status).toBe(200);
@@ -172,6 +190,9 @@ describe("Memory search (`POST /v1/memories/search`)", () => {
       },
       { ...valid, limit: 0 },
       { ...valid, limit: 51 },
+      { ...valid, ranking: "invalid" },
+      { ...valid, relatedLimit: 11 },
+      { ...valid, limit: 2, allocation: { claims: 1, chunks: 2 } },
       { ...valid, filters: { metdata: {} } },
     ]) {
       const { status, json } = await search(body);
