@@ -10,7 +10,9 @@ import {
   gt,
   inArray,
   isNull,
+  type MemoryChange,
   or,
+  recordMemoryChanges,
   schema,
   sql,
 } from "@whimsync/db";
@@ -91,6 +93,13 @@ export async function evaluateAndApplyMutations(
 
   await db.transaction(async (tx) => {
     const now = new Date();
+    // The source first, as elsewhere. Dropped claims reference it, and locking
+    // it only then would deadlock with a deletion that waits for our claims.
+    await tx
+      .select({ id: schema.sources.id })
+      .from(schema.sources)
+      .where(eq(schema.sources.id, payload.sourceId))
+      .for("key share");
     // Lock every claim this unit changes in ID order, as an append's metadata
     // sync does, so transactions sharing claims cannot deadlock
     const changedClaimIds = [
@@ -360,8 +369,44 @@ export async function evaluateAndApplyMutations(
       });
     }
 
-    // 6. Mark the unit's chunks consolidated
+    // 6. Mark the unit's chunks consolidated, and keep what was not saved
     await markSpansConsolidated(tx, payload.spanIds);
+
+    if (payload.droppedClaims?.length) {
+      await tx.insert(schema.droppedClaims).values(
+        payload.droppedClaims.map(({ spanId, ...dropped }) => ({
+          ...scope,
+          ...dropped,
+          sourceId: payload.sourceId,
+          ingestionChunkId: spanId,
+        })),
+      );
+    }
+
+    // 7. Log what changed. Last, because it locks the workspace's log.
+    await recordMemoryChanges(tx, [
+      ...payload.extractedClaims.map(
+        (claim): MemoryChange => ({
+          ...scope,
+          memoryId: claim.id,
+          type: "created",
+        }),
+      ),
+      ...validMutations.map(
+        (mutation): MemoryChange => ({
+          ...scope,
+          memoryId: mutation.targetClaimId,
+          ...(mutation.action === "update"
+            ? {
+                type: "replaced",
+                replacedByMemoryId: mutation.replacementTempId
+                  ? tempIdToUUID.get(mutation.replacementTempId)
+                  : null,
+              }
+            : { type: "retracted" }),
+        }),
+      ),
+    ]);
   });
 
   console.log(

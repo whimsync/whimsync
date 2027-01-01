@@ -35,6 +35,18 @@ When modeling relationship edges (`memory_relationships`, `entity_relationships`
 
 ---
 
+## 3a. Memory Change Log
+- Every transaction that activates, replaces, retracts, expires or deletes a memory must call `recordMemoryChanges(tx, changes)` (`src/memoryChanges.ts`), as its **last** write. It locks the workspace's log until commit, so that positions follow commit order. Taking row locks after it can deadlock.
+- `pending_review` claims are never logged. Entries hold ids only.
+
+---
+
+## 3b. Webhook Events
+- The trigger `ingestion_webhook_events` (migration `0018`) queues webhook deliveries when an ingestion's `status` or `dreaming_status` changes. It is not in the Drizzle schema, so change it with a new custom migration (`drizzle-kit generate --custom`).
+- `webhook_event` mirrors `WEBHOOK_EVENTS` in `packages/core/src/webhooks`.
+
+---
+
 ## 4. Migrations Workflow
 - Never manually edit generated migration SQL files in `packages/db/migrations/`.
 - To generate new migration files after modifying `src/schema/*.ts`:

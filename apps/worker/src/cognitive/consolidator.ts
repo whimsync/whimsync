@@ -2,6 +2,7 @@ import type {
   CandidateClaim,
   CognitiveExtractionResult,
   DreamingConfig,
+  DroppedClaim,
   ModelUsage,
 } from "@whimsync/core";
 import {
@@ -42,6 +43,8 @@ export interface UnitOutcome {
   latencyMs: number;
   diagnostics?: IngestionStats[];
   droppedClaims?: number;
+  /** The dropped claims whose ingestion is known. */
+  dropped?: DroppedClaim[];
   error?: string;
 }
 
@@ -152,12 +155,26 @@ export function groundedResult(
     return row;
   }
   const claims: CognitiveExtractionResult["claims"] = [];
+  const dropped: DroppedClaim[] = [];
   const evidence: ResolvedEvidence[] = [];
   for (const { claim, citations } of resolveClaims(result.claims, chunks)) {
     const valid = citations.filter((e) => e.resolved.chunkId);
     // Assign a cross-turn claim once, to its first resolved span. Count each
     // excerpt against its own span. Never guess between unrelated ingestions.
-    const row = bucket(valid[0]?.chunk ?? citations[0]?.chunk ?? single);
+    const chunk = valid[0]?.chunk ?? citations[0]?.chunk;
+    const row = bucket(chunk ?? single);
+    const drop = (reason: DroppedClaim["reason"]) => {
+      const ingestionId = (chunk ?? single)?.ingestionId;
+      if (!ingestionId) return;
+      dropped.push({
+        content: claim.content,
+        kind: claim.kind,
+        reason,
+        ingestionId,
+        spanId:
+          (chunk ?? (chunks.length === 1 ? single : undefined))?.id ?? null,
+      });
+    };
     row.proposedClaims++;
     for (const e of citations) bucket(e.chunk ?? single).evidence[e.method]++;
     const key = claim.content.trim().replace(/\s+/g, " ");
@@ -167,10 +184,12 @@ export function groundedResult(
     }
     if (!valid.length) {
       row.unsupportedClaims++;
+      drop("unsupported");
       continue;
     }
     if (seen.has(key)) {
       row.duplicateClaims++;
+      drop("duplicate");
       continue;
     }
     seen.add(key);
@@ -188,6 +207,7 @@ export function groundedResult(
   return {
     diagnostics: [...stats.values()],
     evidence,
+    dropped,
     result: {
       claims,
       memoryRelationships: result.memoryRelationships.filter(

@@ -242,6 +242,16 @@ export interface ExtractedClaimWithEmbedding {
   embedding: number[]; // 768-dim vector embedding (`text-embedding-004`)
 }
 
+/** A proposed memory that was not saved, and why. */
+export interface DroppedClaim {
+  content: string;
+  kind: ClaimKind;
+  reason: "unsupported" | "duplicate";
+  ingestionId: string;
+  /** The `ingestion_chunks` row it came from, when the model named one. */
+  spanId: string | null;
+}
+
 /**
  * Typed handoff for one consolidation unit (one LLM call over one or more
  * chunks of a source), produced by the consolidation consumer and committed
@@ -263,4 +273,5 @@ export interface CognitiveExtractionPayload {
   entityRelationships: ProposedEntityRelationship[];
   mutations: ProposedMutation[];
   evidence: EvidenceWithOffsets[];
+  droppedClaims?: DroppedClaim[];
 }

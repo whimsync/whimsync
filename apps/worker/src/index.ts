@@ -5,10 +5,20 @@ import {
   consolidationWorker,
 } from "./consumers/consolidationConsumer";
 import {
+  closeExportWorker,
+  exportWorker,
+  scheduleExportCleanup,
+} from "./consumers/exportConsumer";
+import {
   closeStorageSweepWorker,
   scheduleStorageSweep,
   storageSweepWorker,
 } from "./consumers/storageSweepConsumer";
+import {
+  closeWebhookWorker,
+  scheduleWebhooks,
+  webhookWorker,
+} from "./consumers/webhookConsumer";
 
 console.log(
   "Whimsync BullMQ Worker initialized with shared DB client:",
@@ -19,10 +29,22 @@ console.log(
   chunkerWorker.name,
   "| Storage Sweep Worker:",
   storageSweepWorker.name,
+  "| Webhook Worker:",
+  webhookWorker.name,
+  "| Export Worker:",
+  exportWorker.name,
 );
 
 scheduleStorageSweep().catch((err) => {
   console.error("[Worker] Failed to schedule the storage sweep:", err);
+});
+
+scheduleWebhooks().catch((err) => {
+  console.error("[Worker] Failed to schedule webhooks:", err);
+});
+
+scheduleExportCleanup().catch((err) => {
+  console.error("[Worker] Failed to schedule the export cleanup:", err);
 });
 
 async function gracefulShutdown(signal: string) {
@@ -31,6 +53,8 @@ async function gracefulShutdown(signal: string) {
     await closeChunkerWorker();
     await closeConsolidationWorker();
     await closeStorageSweepWorker();
+    await closeWebhookWorker();
+    await closeExportWorker();
     await db.$client.end();
     console.log("[Worker] Graceful shutdown completed successfully.");
     process.exit(0);

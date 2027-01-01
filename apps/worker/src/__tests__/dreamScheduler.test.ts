@@ -747,6 +747,30 @@ describe("handleChunkingJob post-commit retry idempotency", () => {
     expect(calls).toEqual(["getIngestionSettings"]);
   });
 
+  test("stops quietly when the ingestion is deleted before or during the job", async () => {
+    for (const lookups of [0, 1]) {
+      const { repo, calls } = makeRepo("queued");
+      const settings = repo.getIngestionSettings;
+      let seen = 0;
+      repo.getIngestionSettings = async (id) =>
+        seen++ < lookups ? settings(id) : null;
+      repo.persistIndexedChunks = async () => {
+        throw new Error("violates foreign key constraint");
+      };
+      await handleChunkingJob(
+        { id: "job1", data: baseJob, attemptsMade: 0, opts: { attempts: 1 } },
+        {
+          ...makeInputDeps(repo, calls),
+          schedule: async () => {
+            throw new Error("should not schedule");
+          },
+        },
+      );
+      expect(calls).not.toContain("markFailed");
+      expect(calls.includes("buildRecords")).toBe(lookups === 1);
+    }
+  });
+
   test("marks dreamingScheduleFailed instead of markFailed when scheduling fails after indexing", async () => {
     const { repo, calls } = makeRepo("queued");
 

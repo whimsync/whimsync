@@ -6,13 +6,15 @@
   "exports": {
     ".": "./src/index.ts",
     "./aiClient": "./src/aiClient.ts",
-    "./embeddingService": "./src/embeddingService.ts"
+    "./embeddingService": "./src/embeddingService.ts",
+    "./structuredInference": "./src/structuredInference.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@google/genai": "^2.13.0"
+    "@google/genai": "^2.13.0",
+    "@whimsync/core": "workspace:*"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",

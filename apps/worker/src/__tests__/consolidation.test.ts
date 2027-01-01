@@ -290,6 +290,42 @@ describe("Consolidation run (`runConsolidation`)", () => {
     }
   });
 
+  test("stops without an error when the source is deleted during the run", async () => {
+    const local = await seedWorkerScope();
+    try {
+      const { ingestionId } = await seedPendingChunks(local, [
+        NOISE,
+        QUESTION,
+        DECISION,
+        EXAM,
+      ]);
+      const result = await runConsolidation(
+        { ...local, mode: "instant", ingestionId },
+        {
+          finalAttempt: false,
+          config: CONFIG,
+          deps: {
+            jev: fakeJev,
+            extract: async () => {
+              await db
+                .delete(schema.sources)
+                .where(eq(schema.sources.id, local.sourceId));
+              return decisionResult();
+            },
+          },
+        },
+      );
+      expect(result.committedUnits).toBe(0);
+      const claims = await db
+        .select()
+        .from(schema.memoryClaims)
+        .where(eq(schema.memoryClaims.workspaceId, local.workspaceId));
+      expect(claims).toEqual([]);
+    } finally {
+      await cleanupWorkerScopes([local]);
+    }
+  });
+
   test("filters noise, reuses chunk embeddings, consolidates and settles dreaming", async () => {
     embedSingleCalls = 0;
     const { ingestionId, chunkIds } = await seedPendingChunks(scope, [
@@ -434,6 +470,66 @@ describe("Consolidation run (`runConsolidation`)", () => {
     expect(finalErr).toBeInstanceOf(Error);
     expect((await chunkRows(chunkIds))[0]?.dreamStatus).toBe("failed");
     expect((await getIngestion(ingestionId)).dreamingStatus).toBe("failed");
+  });
+
+  test("saves why proposed memories were dropped, with the slice they came from", async () => {
+    const { ingestionId, chunkIds } = await seedPendingChunks(scope, [
+      DECISION,
+      EXAM,
+    ]);
+    const [base] = decisionResult().claims;
+    const quoting = (excerpt: string, chunkIndex: number) => [
+      { chunkIndex, excerpt },
+    ];
+    const kept = {
+      ...base,
+      content: "The exam is soon.",
+      evidence: quoting("exam tomorrow", 1),
+    };
+    await runConsolidation(
+      { ...scope, mode: "instant", ingestionId },
+      {
+        finalAttempt: false,
+        config: CONFIG,
+        deps: {
+          jev: fakeJev,
+          extract: async () => ({
+            claims: [
+              kept,
+              { ...kept, tempId: "c2" },
+              {
+                ...base,
+                tempId: "c3",
+                content: "Made up",
+                evidence: quoting("never said this", 0),
+              },
+              { ...base, tempId: "c4", content: "No quote", evidence: [] },
+            ],
+            memoryRelationships: [],
+            entityRelationships: [],
+            mutations: [],
+          }),
+        },
+      },
+    );
+    const rows = await db
+      .select({
+        content: schema.droppedClaims.content,
+        reason: schema.droppedClaims.reason,
+        chunkId: schema.ingestionChunks.chunkId,
+      })
+      .from(schema.droppedClaims)
+      .leftJoin(
+        schema.ingestionChunks,
+        eq(schema.ingestionChunks.id, schema.droppedClaims.ingestionChunkId),
+      )
+      .where(eq(schema.droppedClaims.ingestionId, ingestionId))
+      .orderBy(schema.droppedClaims.content);
+    expect(rows).toEqual([
+      { content: "Made up", reason: "unsupported", chunkId: chunkIds[0] },
+      { content: "No quote", reason: "unsupported", chunkId: null },
+      { content: kept.content, reason: "duplicate", chunkId: chunkIds[1] },
+    ]);
   });
 
   test("a failed mutation commit discards the unit's pending claims before the retry", async () => {

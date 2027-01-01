@@ -34,6 +34,12 @@ export interface OrgWithRole {
   joinedAt: Date;
 }
 
+/** The org and workspace a request was authorized for. */
+export interface WorkspaceScope {
+  orgId: string;
+  workspaceId: string;
+}
+
 export interface AppVariables {
   user: User;
   orgId: string | null;

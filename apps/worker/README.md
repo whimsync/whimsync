@@ -51,6 +51,17 @@ Asynchronous BullMQ worker engine running on Bun, orchestrating content chunking
 - **Why:** `replace` releases a deleted ingestion's objects right after its request commits (`releaseIngestionArtifacts` in `apps/api`), but some objects are written or left behind afterwards: a parser still running for the deleted ingestion, a failed best-effort delete, or an upload whose request died before its row was inserted.
 - **Workflow (`storage/storageSweep.ts`):** Streams every key under `uploads/`, groups keys by ingestion ID (`uploads/{orgId}/{workspaceId}/{ingestionId}/...`), and for ingestions whose row no longer exists deletes the objects that are older than `STORAGE_SWEEP_GRACE_MS` and not referenced by any remaining ingestion (the parse cache shares keys). Keys outside that layout are left alone.
 
+### 4. Webhooks (`webhookConsumer.ts`)
+- **Queue:** `webhooks`, a scheduled job every 5 seconds. Its own queue, so slow receivers never delay ingestion.
+- **Events:** Ingestion events become `webhook_deliveries` rows through the database trigger `ingestion_webhook_events`, in the transaction that changes the ingestion (API, worker or extractor). Memory events are read from `memory_changes` (`queueMemoryEvents`).
+- **Delivery (`webhooks/webhookDelivery.ts`):** Claims due rows with `SKIP LOCKED`, at most 5 per webhook at once, and sends them. Failures are retried for about a day, and a webhook that keeps failing is disabled. Ended deliveries are kept for 30 days.
+- **Safety (`webhooks/sendWebhook.ts`):** HTTPS only. The host is resolved once, every address must be public, and the connection is pinned to a checked address. Redirects are not followed.
+
+### 5. Exports (`exportConsumer.ts`)
+- **Queue:** `exports`, one job per `exports` row, and an hourly cleanup job.
+- **Workflow (`exports/memoryExport.ts`):** Reads the memories page by page in one `REPEATABLE READ` transaction into a temporary file, then uploads it to `exports/{orgId}/{workspaceId}/{exportId}.jsonl`. The worker needs disk space for the largest export.
+- **Cleanup:** Deletes files that expired or whose row is gone, such as those of a deleted workspace. Fails exports that are unfinished after 6 hours, and deletes rows after 30 days.
+
 ---
 
 ## 3. Environment Variables
@@ -88,7 +99,7 @@ Run `bun run db:migrate` before restarting workers. Migration 0015 removes obsol
 
 New claims activate from pending review. The model returns the complete replacement for an update and selects still-valid verbatim spans from the targeted prior claim. Only unique matches within that predecessor's evidence can carry over. Stale targets or invalid selections roll back the unit. Retractions retain the reason and have no replacement.
 
-New semantic edges are limited to `CONTRADICTS` and `DERIVES`. The worker writes `UPDATES` for version history. Retirement closes active semantic and entity edges. Retrieval excludes due claims immediately. A separate recurring BullMQ job on the storage sweep queue archives due claims as `expired` every 15 minutes. Set `DREAM_EXPIRY_INTERVAL_MS=0` to disable this job. Archiving preserves source text, evidence and version history.
+New semantic edges are limited to `CONTRADICTS` and `DERIVES`. The worker writes `UPDATES` for version history. Retirement closes active semantic and entity edges. Retrieval excludes due claims immediately. A separate recurring BullMQ job on the storage sweep queue archives due claims as `expired` every 15 minutes. Set `DREAM_EXPIRY_INTERVAL_MS=0` to disable this job. Archiving preserves source text, evidence and version history. Another daily job on the same queue deletes change log entries older than 91 days.
 
 ### Choosing inference providers
 

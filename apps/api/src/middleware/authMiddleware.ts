@@ -9,7 +9,7 @@ import {
   ValidationError,
 } from "../lib/errors";
 import { WorkspaceSelectorSchema } from "../schemas/workspace";
-import { orgService } from "../services/orgService";
+import { orgService, type WorkspacePermission } from "../services/orgService";
 import { userService } from "../services/userService";
 
 import type { AppVariables, ClerkSessionClaims } from "../types";
@@ -104,7 +104,7 @@ async function readWorkspaceField(
     }
   }
 
-  if (c.req.method !== "POST" && c.req.method !== "PUT") {
+  if (!["POST", "PUT", "PATCH"].includes(c.req.method)) {
     return undefined;
   }
 
@@ -135,7 +135,7 @@ async function readWorkspaceField(
  * `?workspace=` cannot then select another workspace than the validated one.
  */
 export const workspaceAuthGuard = (
-  requiredPermission: "read" | "write",
+  requiredPermission: WorkspacePermission,
   { bodyOnly = false }: { bodyOnly?: boolean } = {},
 ) =>
   createMiddleware<{ Variables: AppVariables }>(async (c, next) => {

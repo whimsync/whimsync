@@ -74,6 +74,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@google/genai": "^2.13.0",
+        "@whimsync/core": "workspace:*",
       },
       "devDependencies": {
         "@types/bun": "^1.4.4",

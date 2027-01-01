@@ -33,7 +33,7 @@ export interface ChunkerRepoLike {
     operation: "create" | "append" | "replace";
     taskType: "memory" | "only_rag";
     dreaming: "dynamic" | "instant";
-  }>;
+  } | null>;
   loadIngestionChunks(
     ingestionId: string,
   ): Promise<{ id: string; rawText: string }[]>;
@@ -264,6 +264,21 @@ function withCachedChunks(
 }
 
 /**
+ * Whether a job failed because its ingestion is gone, so there is nothing to
+ * retry. A failed lookup is no proof of that.
+ */
+async function isDeleted(
+  deps: ChunkingHandlerDeps,
+  ingestionId: string,
+): Promise<boolean> {
+  try {
+    return (await deps.repo.getIngestionSettings(ingestionId)) === null;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Handles one Stage 3 chunking & immediate indexing job.
  *
  * Skips splitting/embedding/inserting if the ingestion is already `completed`
@@ -298,6 +313,12 @@ export async function handleChunkingJob(
 
   try {
     const settings = await deps.repo.getIngestionSettings(ingestionId);
+    if (!settings) {
+      console.log(
+        `[ChunkerConsumer] Ingestion ${ingestionId} was deleted; skipping job ${job.id}.`,
+      );
+      return;
+    }
     indexed = settings.status === "completed";
 
     // Appends take their place in the source in the order they were received
@@ -406,9 +427,12 @@ export async function handleChunkingJob(
 
     // An upload may have switched the task type while this job ran
     // (and with it the dreaming mode)
-    const { taskType, dreaming } = indexedNow
+    const latest = indexedNow
       ? await deps.repo.getIngestionSettings(ingestionId)
       : settings;
+    // Deleted once indexed: nothing is left to dream about
+    if (!latest) return;
+    const { taskType, dreaming } = latest;
     if (taskType === "memory") {
       const { delayMs } = await deps.schedule(
         deps.queue,
@@ -425,6 +449,12 @@ export async function handleChunkingJob(
     }
   } catch (err) {
     if (err instanceof DelayedError) throw err;
+    if (await isDeleted(deps, ingestionId)) {
+      console.log(
+        `[ChunkerConsumer] Ingestion ${ingestionId} was deleted while job ${job.id} ran; stopping.`,
+      );
+      return;
+    }
     console.error(
       `[ChunkerConsumer] Chunking failed for ingestion ${ingestionId} (attempt ${job.attemptsMade + 1}/${job.opts.attempts ?? 1}):`,
       err,

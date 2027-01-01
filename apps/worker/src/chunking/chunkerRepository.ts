@@ -231,7 +231,10 @@ export class ChunkerRepository {
       .where(eq(schema.ingestions.id, ingestionId));
   }
 
-  /** Status, task type and dreaming mode chosen at ingestion time. */
+  /**
+   * Status, task type and dreaming mode chosen at ingestion time. Null once the
+   * ingestion was deleted, with its source or by a `replace`.
+   */
   async getIngestionSettings(ingestionId: string) {
     const [row] = await db
       .select({
@@ -243,8 +246,7 @@ export class ChunkerRepository {
       .from(schema.ingestions)
       .where(eq(schema.ingestions.id, ingestionId))
       .limit(1);
-    if (!row) throw new Error(`Ingestion not found: ${ingestionId}`);
-    return row;
+    return row ?? null;
   }
 
   /** Chunks the API already inserted for this ingestion (inline fast path). */

@@ -3,6 +3,8 @@ import {
   type ChunkingJobData,
   DOCUMENT_PARSING_QUEUE,
   type DocumentParsingJobData,
+  EXPORT_QUEUE,
+  type ExportJobData,
   PIPELINE_JOB_OPTIONS,
 } from "@whimsync/core";
 import { Queue } from "bullmq";
@@ -53,5 +55,10 @@ export const documentParsingQueue = new PipelineQueue<DocumentParsingJobData>(
 
 export const chunkingQueue = new PipelineQueue<ChunkingJobData>(
   CHUNKING_QUEUE,
+  redisConnection,
+);
+
+export const exportQueue = new PipelineQueue<ExportJobData>(
+  EXPORT_QUEUE,
   redisConnection,
 );

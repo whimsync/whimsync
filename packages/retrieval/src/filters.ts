@@ -32,7 +32,7 @@ function sourceConditions(
  * `@>` lets the GIN index serve the match, but accepts partial objects and
  * arrays, so those values are also compared for equality.
  */
-function metadataConditions(
+export function metadataConditions(
   column: SQLWrapper,
   metadata: SearchFilters["metadata"],
 ): SQL[] {

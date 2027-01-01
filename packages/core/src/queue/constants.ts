@@ -4,6 +4,8 @@ export const CHUNKING_QUEUE = "chunking";
 export const CONSOLIDATION_QUEUE = "consolidation";
 export const CITATION_BBOX_QUEUE = "citation-bbox";
 export const STORAGE_SWEEP_QUEUE = "storage-sweep";
+export const WEBHOOK_QUEUE = "webhooks";
+export const EXPORT_QUEUE = "exports";
 
 /**
  * Retry and retention settings of every pipeline job, whichever service enqueues

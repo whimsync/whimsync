@@ -466,6 +466,60 @@ describe("memoryIngestService.ingestFiles", () => {
     expect(objects.has(sharedKey ?? "")).toBe(true);
   });
 
+  test("deleting a source removes its files, but not those another source uses", async () => {
+    const remove = async (id: string) =>
+      (
+        await app.request(`/v1/sources/${id}?workspace=default`, {
+          method: "DELETE",
+          headers: { "x-test-clerk-user-id": testClerkId, "x-org-id": orgId },
+        })
+      ).status;
+    const content = `# Shared ${crypto.randomUUID()}`;
+    const [owner] = await ingest([textFile("shared.md", content)]);
+    const [borrower] = await ingest([textFile("shared.md", content)]);
+    const [own] = await ingest(
+      [textFile("own.md", `# Own ${crypto.randomUUID()}`)],
+      { sourceId: owner.sourceId },
+    );
+    const sharedKey = (await getIngestion(owner.ingestionId)).rawStorageKey;
+    const ownKey = (await getIngestion(own.ingestionId)).rawStorageKey;
+    expect(objects.has(ownKey ?? "")).toBe(true);
+
+    expect(await remove(owner.sourceId)).toBe(200);
+    expect(await getIngestion(own.ingestionId)).toBeUndefined();
+    expect(objects.has(ownKey ?? "")).toBe(false);
+    expect(objects.has(sharedKey ?? "")).toBe(true);
+    expect((await getIngestion(borrower.ingestionId)).rawStorageKey).toBe(
+      sharedKey,
+    );
+  });
+
+  test("an upload to a source deleted meanwhile is a conflict, and leaves no file", async () => {
+    const customId = `doc_${crypto.randomUUID()}`;
+    const [first] = await ingest([textFile("a.md", "# First")], { customId });
+    for (const mode of ["append", "replace"] as const) {
+      const [target] = await ingest([textFile("a.md", `# ${mode}`)], {
+        customId: `${customId}_${mode}`,
+      });
+      const stored = objects.size;
+      // Holds the row until the upload waits on it, then commits the delete
+      let upload: Promise<unknown> = Promise.resolve();
+      await db.transaction(async (tx) => {
+        await tx
+          .delete(schema.sources)
+          .where(eq(schema.sources.id, target.sourceId));
+        upload = ingest([textFile("b.md", `# Late ${mode}`)], {
+          sourceId: target.sourceId,
+          mode,
+        }).catch((err) => err);
+        await Bun.sleep(200);
+      });
+      expect(await upload).toMatchObject({ code: "CONFLICT", status: 409 });
+      expect(objects.size).toBe(stored);
+    }
+    expect(await getSource(first.sourceId)).toBeDefined();
+  });
+
   test("bytes already in the source are reported as existing, without an upload left behind", async () => {
     const content = `# Duplicate ${crypto.randomUUID()}`;
     const [first] = await ingest([textFile("dup.md", content)]);

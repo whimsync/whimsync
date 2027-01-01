@@ -7,11 +7,18 @@ import {
   type IngestionJobScope,
 } from "@whimsync/core";
 import { type Database, db, lockNextChunkIndex, schema } from "@whimsync/db";
-import { and, asc, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { FAST_PATH_CHAR_LIMIT } from "../config/constants";
-import { NotFoundError, ServiceUnavailableError } from "../lib/errors";
+import {
+  AppError,
+  ConflictError,
+  NotFoundError,
+  ServiceUnavailableError,
+  ValidationError,
+} from "../lib/errors";
 import { getExtension } from "../lib/fileValidation";
 import { chunkingQueue, documentParsingQueue } from "../lib/queue";
+import { recordDeletedMemories } from "./memoryChangeService";
 import {
   discardUploads,
   type ReleasedIngestion,
@@ -32,6 +39,8 @@ interface ResolvedSource {
   operation: IngestionOperation;
   // Ingestions deleted by `replace`, whose storage artifacts are released after commit
   released: ReleasedIngestion[];
+  // Memories deleted by `replace`, logged at the end of the transaction
+  removed: { id: string; status: string }[];
 }
 
 /**
@@ -82,6 +91,21 @@ export interface IngestTextResult {
   chunkId?: string;
 }
 
+/** Outcome of one text of a batch. The ids are null when it was not stored. */
+export interface BatchItemResult {
+  sourceId: string | null;
+  ingestionId: string | null;
+  status: "accepted" | "failed";
+  error: { code: string; message: string } | null;
+}
+
+/** `DELETE /v1/sources/:id` committed between finding the source and using it. */
+class SourceDeletedError extends ConflictError {
+  constructor() {
+    super("The source was deleted during this request. Try again.");
+  }
+}
+
 export class MemoryIngestService {
   /**
    * Ingest plain text into a source. Enforces the fast-path threshold:
@@ -90,71 +114,190 @@ export class MemoryIngestService {
    * - longer text, and every append: sent to the chunker
    */
   async ingestText(input: IngestTextInput): Promise<IngestTextResult> {
-    const { scope, chunkId, released } = await db.transaction(async (tx) => {
-      const { source, operation, released } = await this.resolveSource(
-        tx,
-        input,
-      );
+    const { enqueued, ...result } = await this.storeText(input);
+    if (!enqueued) {
+      throw new ServiceUnavailableError(ENQUEUE_FAILED_MESSAGE);
+    }
+    return result;
+  }
 
-      // Appends always go to the chunker, which may merge them into the
-      // source's last chunk or drop them as duplicates
-      const isFastPath =
-        operation !== "append" && input.text.length <= FAST_PATH_CHAR_LIMIT;
+  /**
+   * Ingests texts in order, with one result each. Targets that cannot work are
+   * rejected before anything is stored. Later failures are reported per item,
+   * and the request fails (503) only when no item was accepted.
+   */
+  async ingestTexts(
+    scope: Pick<SourceTarget, "orgId" | "workspaceId" | "userId">,
+    items: Omit<IngestTextInput, keyof typeof scope>[],
+  ): Promise<BatchItemResult[]> {
+    await this.checkBatchTargets(scope.workspaceId, items);
+    const results: BatchItemResult[] = [];
+    const failed = (error: BatchItemResult["error"]): BatchItemResult => ({
+      sourceId: null,
+      ingestionId: null,
+      status: "failed",
+      error,
+    });
+    const queueDown = {
+      code: "SERVICE_UNAVAILABLE",
+      message: ENQUEUE_FAILED_MESSAGE,
+    };
+    let queueFailed = false;
+    for (const item of items) {
+      // Each try waits for the queue's timeout, so one failure is enough. The
+      // rest is not stored.
+      if (queueFailed) {
+        results.push(failed(queueDown));
+        continue;
+      }
+      try {
+        const { sourceId, ingestionId, enqueued } = await this.storeText({
+          ...item,
+          ...scope,
+        });
+        queueFailed = !enqueued;
+        results.push({
+          sourceId,
+          ingestionId,
+          status: enqueued ? "accepted" : "failed",
+          error: enqueued ? null : queueDown,
+        });
+      } catch (err) {
+        // The items before this one are already accepted, so report it
+        if (!(err instanceof AppError)) {
+          console.error("[MemoryIngest] Batch item failed:", err);
+        }
+        results.push(
+          failed(
+            err instanceof AppError
+              ? { code: err.code, message: err.message }
+              : {
+                  code: "INTERNAL_ERROR",
+                  message: "An unexpected error occurred.",
+                },
+          ),
+        );
+      }
+    }
+    if (queueFailed && results.every((result) => result.status === "failed")) {
+      throw new ServiceUnavailableError(ENQUEUE_FAILED_MESSAGE);
+    }
+    return results;
+  }
 
-      const [ingestion] = await tx
-        .insert(schema.ingestions)
-        .values({
-          sourceId: source.id,
+  /**
+   * Every `sourceId` must exist, and `replace` cannot share its source with
+   * another item: it would delete what the request itself just added.
+   */
+  private async checkBatchTargets(
+    workspaceId: string,
+    items: Pick<IngestTextInput, "sourceId" | "customId" | "mode">[],
+  ): Promise<void> {
+    const ids = [...new Set(items.flatMap((item) => item.sourceId ?? []))];
+    const customIds = new Map<string, string | null>();
+    if (ids.length > 0) {
+      const rows = await db
+        .select({ id: schema.sources.id, customId: schema.sources.customId })
+        .from(schema.sources)
+        .where(
+          and(
+            eq(schema.sources.workspaceId, workspaceId),
+            inArray(schema.sources.id, ids),
+          ),
+        );
+      for (const row of rows) customIds.set(row.id, row.customId);
+    }
+    const uses = new Map<string, { count: number; replace: boolean }>();
+    for (const [index, item] of items.entries()) {
+      if (item.sourceId && !customIds.has(item.sourceId)) {
+        throw new NotFoundError(`Source '${item.sourceId}' of item ${index}`);
+      }
+      // A source can be named by either ID
+      const customId =
+        item.customId ?? (item.sourceId && customIds.get(item.sourceId));
+      const target = customId ? `custom:${customId}` : item.sourceId;
+      if (!target) continue;
+      const use = uses.get(target) ?? { count: 0, replace: false };
+      use.count++;
+      use.replace ||= item.mode === "replace";
+      uses.set(target, use);
+      if (use.replace && use.count > 1) {
+        throw new ValidationError(
+          `Item ${index} shares its source with another item, and one of them has mode "replace"`,
+        );
+      }
+    }
+  }
+
+  /** Stores one text and queues it. `enqueued` is false if the queue is down. */
+  private async storeText(
+    input: IngestTextInput,
+  ): Promise<IngestTextResult & { enqueued: boolean }> {
+    const { scope, chunkId, released } = await this.withSource(
+      input,
+      async (tx, resolved) => {
+        const { source, operation, released } = resolved;
+
+        // Appends always go to the chunker, which may merge them into the
+        // source's last chunk or drop them as duplicates
+        const isFastPath =
+          operation !== "append" && input.text.length <= FAST_PATH_CHAR_LIMIT;
+
+        const [ingestion] = await tx
+          .insert(schema.ingestions)
+          .values({
+            sourceId: source.id,
+            orgId: input.orgId,
+            workspaceId: input.workspaceId,
+            createdByUserId: input.userId,
+            operation,
+            sourceType: "inline_text",
+            rawText: input.text,
+            status: isFastPath ? "indexing" : "queued",
+            totalChunks: isFastPath ? 1 : 0,
+            taskType: input.taskType ?? "memory",
+            dreaming: input.dreaming ?? "dynamic",
+          })
+          .returning({ id: schema.ingestions.id });
+
+        const scope: IngestionJobScope = {
           orgId: input.orgId,
           workspaceId: input.workspaceId,
-          createdByUserId: input.userId,
-          operation,
-          sourceType: "inline_text",
-          rawText: input.text,
-          status: isFastPath ? "indexing" : "queued",
-          totalChunks: isFastPath ? 1 : 0,
-          taskType: input.taskType ?? "memory",
-          dreaming: input.dreaming ?? "dynamic",
-        })
-        .returning({ id: schema.ingestions.id });
+          sourceId: source.id,
+          ingestionId: ingestion.id,
+        };
 
-      const scope: IngestionJobScope = {
-        orgId: input.orgId,
-        workspaceId: input.workspaceId,
-        sourceId: source.id,
-        ingestionId: ingestion.id,
-      };
+        if (!isFastPath) {
+          return { scope, chunkId: undefined, released };
+        }
 
-      if (!isFastPath) {
-        return { scope, chunkId: undefined, released };
-      }
-
-      const [chunk] = await tx
-        .insert(schema.chunks)
-        .values({
-          orgId: scope.orgId,
-          workspaceId: scope.workspaceId,
+        const [chunk] = await tx
+          .insert(schema.chunks)
+          .values({
+            orgId: scope.orgId,
+            workspaceId: scope.workspaceId,
+            sourceId: scope.sourceId,
+            chunkIndex: await lockNextChunkIndex(tx, source.id),
+            chunkStartOffset: 0,
+            chunkEndOffset: input.text.length,
+            rawText: input.text,
+          })
+          .returning({ id: schema.chunks.id });
+        await tx.insert(schema.ingestionChunks).values({
           sourceId: scope.sourceId,
-          chunkIndex: await lockNextChunkIndex(tx, source.id),
+          ingestionId: scope.ingestionId,
+          chunkId: chunk.id,
           chunkStartOffset: 0,
           chunkEndOffset: input.text.length,
-          rawText: input.text,
-        })
-        .returning({ id: schema.chunks.id });
-      await tx.insert(schema.ingestionChunks).values({
-        sourceId: scope.sourceId,
-        ingestionId: scope.ingestionId,
-        chunkId: chunk.id,
-        chunkStartOffset: 0,
-        chunkEndOffset: input.text.length,
-        taskType: input.taskType ?? "memory",
-        // Not dreamable until the chunker has indexed it and set the task's
-        // dream status, so a running consolidation cannot claim it early
-        dreamStatus: "skipped",
-      });
+          taskType: input.taskType ?? "memory",
+          // Not dreamable until the chunker has indexed it and set the task's
+          // dream status, so a running consolidation cannot claim it early
+          dreamStatus: "skipped",
+        });
 
-      return { scope, chunkId: chunk.id, released };
-    });
+        return { scope, chunkId: chunk.id, released };
+      },
+    );
 
     await releaseIngestionArtifacts(released);
 
@@ -170,14 +313,11 @@ export class MemoryIngestService {
     const enqueued = await this.enqueueOrFail(scope.ingestionId, () =>
       chunkingQueue.add(CHUNKING_QUEUE, jobPayload),
     );
-    if (!enqueued) {
-      throw new ServiceUnavailableError(ENQUEUE_FAILED_MESSAGE);
-    }
-
     return {
       sourceId: scope.sourceId,
       ingestionId: scope.ingestionId,
       chunkId,
+      enqueued,
     };
   }
 
@@ -419,11 +559,8 @@ export class MemoryIngestService {
             cachedIngestionId?: string;
           };
       try {
-        prepared = await db.transaction(async (tx) => {
-          const { source, operation, released } = await this.resolveSource(
-            tx,
-            target,
-          );
+        prepared = await this.withSource(target, async (tx, resolved) => {
+          const { source, operation, released } = resolved;
 
           const duplicate = await this.findLiveIngestionByHash(
             tx,
@@ -552,6 +689,19 @@ export class MemoryIngestService {
     }
   }
 
+  /** Runs `work` in a transaction that resolves the target source first. */
+  private withSource<Result>(
+    target: SourceTarget,
+    work: (tx: Transaction, resolved: ResolvedSource) => Promise<Result>,
+  ): Promise<Result> {
+    return db.transaction(async (tx) => {
+      const resolved = await this.resolveSource(tx, target);
+      const result = await work(tx, resolved);
+      await recordDeletedMemories(tx, target, resolved.removed);
+      return result;
+    });
+  }
+
   /**
    * Finds or creates the target source and decides the ingestion operation.
    * - `sourceId`: must exist in the workspace (404 otherwise).
@@ -596,7 +746,7 @@ export class MemoryIngestService {
         })
         .returning();
       if (source) {
-        return { source, operation: "create", released: [] };
+        return { source, operation: "create", released: [], removed: [] };
       }
       [source] = await tx
         .select()
@@ -608,12 +758,13 @@ export class MemoryIngestService {
           ),
         )
         .limit(1);
+      if (!source) throw new SourceDeletedError();
     } else {
       [source] = await tx
         .insert(schema.sources)
         .values(newSourceValues(target))
         .returning();
-      return { source, operation: "create", released: [] };
+      return { source, operation: "create", released: [], removed: [] };
     }
 
     if (target.mode === "replace") {
@@ -625,9 +776,13 @@ export class MemoryIngestService {
         .from(schema.sources)
         .where(eq(schema.sources.id, source.id))
         .for("no key update");
-      await tx
+      const removed = await tx
         .delete(schema.memoryClaims)
-        .where(eq(schema.memoryClaims.sourceId, source.id));
+        .where(eq(schema.memoryClaims.sourceId, source.id))
+        .returning({
+          id: schema.memoryClaims.id,
+          status: schema.memoryClaims.status,
+        });
       await tx
         .delete(schema.chunks)
         .where(eq(schema.chunks.sourceId, source.id));
@@ -655,7 +810,8 @@ export class MemoryIngestService {
         })
         .where(eq(schema.sources.id, source.id))
         .returning();
-      return { source: updated, operation: "replace", released };
+      if (!updated) throw new SourceDeletedError();
+      return { source: updated, operation: "replace", released, removed };
     }
 
     const [updated] = await tx
@@ -672,11 +828,17 @@ export class MemoryIngestService {
       })
       .where(eq(schema.sources.id, source.id))
       .returning();
+    if (!updated) throw new SourceDeletedError();
     if (target.metadata) {
       await syncClaimMetadata(tx, updated);
     }
 
-    return { source: updated, operation: "append", released: [] };
+    return {
+      source: updated,
+      operation: "append",
+      released: [],
+      removed: [],
+    };
   }
 
   /**

@@ -1,0 +1,2 @@
+ALTER TABLE "ingestion_chunks" ADD CONSTRAINT "ingestion_chunks_id_source_key" UNIQUE("id","source_id");--> statement-breakpoint
+ALTER TABLE "webhooks" ADD CONSTRAINT "webhooks_id_ws_key" UNIQUE("id","workspace_id");

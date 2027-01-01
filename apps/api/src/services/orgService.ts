@@ -16,9 +16,12 @@ export const DEFAULT_WORKSPACE_SLUG = "default";
 const DEFAULT_WORKSPACE_NAME = "Default";
 
 /** Workspace roles allowed to perform each access level. */
-const WORKSPACE_ROLES_FOR: Record<"read" | "write", WorkspaceRole[]> = {
+export type WorkspacePermission = "read" | "write" | "admin";
+
+const WORKSPACE_ROLES_FOR: Record<WorkspacePermission, WorkspaceRole[]> = {
   read: ["viewer", "editor", "admin"],
   write: ["editor", "admin"],
+  admin: ["admin"],
 };
 
 export class OrgService {
@@ -194,7 +197,7 @@ export class OrgService {
     workspaceId: string,
     userId: string,
     orgRole: OrgRole,
-    requiredPermission: "read" | "write",
+    requiredPermission: WorkspacePermission,
   ): Promise<boolean> {
     if (orgRole === "owner" || orgRole === "admin") {
       return true;

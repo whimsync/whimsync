@@ -44,7 +44,7 @@ Place code strictly in its designated directory to maintain clean separation of 
 ---
 
 ## 4. Validation & Error Handling Architecture
-- **Standardized Route Validation (`lib/validate.ts`):** Never use raw `@hono/zod-validator`. Always use `validate("json" | "param" | "form", Schema)` from `../lib/validate`.
+- **Standardized Route Validation (`lib/validate.ts`):** Never use raw `@hono/zod-validator`. Always use `validate("json" | "param" | "query" | "form", Schema)` from `../lib/validate`.
 - **Controller Type Binding:** Controllers consuming validated input must type the context with `ValidatedContext<Target, typeof Schema>` and access cleaned data via `c.req.valid(target)`.
 - **No Manual Error JSON:** Never return manual `c.json({ error: ... }, status)` for operational failures. Throw typed operational subclasses from `../lib/errors`:
   - `throw new UnauthorizedError(message)` -> `401 UNAUTHORIZED`
@@ -64,7 +64,13 @@ Every authenticated route must apply the proper guard chain:
 1. `clerkAuth`: Verifies Clerk identity or parses mock test headers (`x-test-clerk-user-id`), which are accepted only when `NODE_ENV` is `test` or `development`.
 2. `authGuard()`: Verifies user exists in PostgreSQL or atomically provisions the user, personal organization, and its default workspace (`findOrProvisionUser`).
 3. `orgGuard()`: Strictly validates the `x-org-id` header (must be a UUID, else 400) against user memberships. Sets `orgId` and `orgRole` in context.
-4. `workspaceAuthGuard("read" | "write")`: Resolves the workspace slug from the query, path or body (`workspace`, default: the org's default workspace; a present but malformed or empty slug is a 400, validated with `WorkspaceSelectorSchema` from `schemas/workspace.ts`), 404s if missing, and checks the member's workspace role (bypassed for `owner` and `admin`). Sets `workspace` in context. Place `bodyLimit` before it on upload routes. If the schema requires `workspace` in the body (search), run `validate` first and pass `{ bodyOnly: true }`, so the URL cannot select another workspace.
+4. `workspaceAuthGuard("read" | "write" | "admin")`: Resolves the workspace slug from the query, path or body (`workspace`, default: the org's default workspace; a present but malformed or empty slug is a 400, validated with `WorkspaceSelectorSchema` from `schemas/workspace.ts`), 404s if missing, and checks the member's workspace role (bypassed for `owner` and `admin`). Sets `workspace` in context. Place `bodyLimit` before it on upload routes. If the schema requires `workspace` in the body (search, forget, `PATCH`), run `validate` first and pass `{ bodyOnly: true }`, so the URL cannot select another workspace. Read routes require `?workspace=`: run `validate("query", ...)` first (`schemas/read.ts`), so a missing value is a 400 and not the default workspace.
+
+---
+
+## 5a. Verify (`verify/judge.ts`)
+- No database access: `whimsync-evals` calls `judgeStatement` directly. After changing the prompt or reply format, run `bun run verify -- --runs 3` there. Wrong `supported` verdicts must stay at 0.
+- A failure is a `503`, never an `unknown` verdict. Quotes are only returned if they are word for word in the stored text.
 
 ---
 

@@ -66,6 +66,7 @@ export async function generateTextEmbedding(
 /** Embeds texts in order, up to EMBED_BATCH_SIZE per request. */
 export async function generateTextEmbeddingsBatch(
   texts: string[],
+  options: { abortSignal?: AbortSignal } = {},
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
 
@@ -74,6 +75,7 @@ export async function generateTextEmbeddingsBatch(
     const batch = texts.slice(i, i + EMBED_BATCH_SIZE);
     const response = await executeEmbedContent(
       batch.map((t) => formatEmbeddingInput(t, "document")),
+      options.abortSignal,
     );
     const vectors = response.embeddings?.map((e) => e.values) ?? [];
     if (

@@ -7,7 +7,7 @@ mock.module("../services/embeddingService", () => ({
 }));
 
 import type { ClaimKind, CognitiveExtractionPayload } from "@whimsync/core";
-import { and, db, eq, inArray, schema } from "@whimsync/db";
+import { and, asc, db, eq, inArray, schema } from "@whimsync/db";
 import { expireDueClaims } from "../mutations/claimLifecycle";
 import { evaluateAndApplyMutations } from "../mutations/mutationEngine";
 import { fetchCandidateClaims } from "../services/claimPersistence";
@@ -19,6 +19,20 @@ import {
   seedWorkerScope,
   type WorkerTestScope,
 } from "./testUtils";
+
+/** The change log entries of these memories, in order. */
+async function changesOf(ids: string[]) {
+  const log = schema.memoryChanges;
+  return db
+    .select({
+      memoryId: log.memoryId,
+      type: log.type,
+      replacedByMemoryId: log.replacedByMemoryId,
+    })
+    .from(log)
+    .where(inArray(log.memoryId, ids))
+    .orderBy(asc(log.position));
+}
 
 let scope: WorkerTestScope;
 let otherScope: WorkerTestScope;
@@ -295,6 +309,10 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
     expect(await expireDueClaims(scope.workspaceId)).toBe(1);
     expect(await expireDueClaims(scope.workspaceId)).toBe(0);
     expect((await status(due)).status).toBe("expired");
+    expect(await changesOf([old, due, live, foreign])).toEqual([
+      { memoryId: old, type: "retracted", replacedByMemoryId: null },
+      { memoryId: due, type: "expired", replacedByMemoryId: null },
+    ]);
     expect((await status(foreign)).status).toBe("active");
     expect((await status(live)).status).toBe("active");
     const links = await db
@@ -391,6 +409,14 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
       .from(schema.memoryClaims)
       .where(eq(schema.memoryClaims.id, oldClaimId));
     expect(superseded.status).toBe("superseded");
+    expect(await changesOf([oldClaimId, replacementId])).toEqual([
+      { memoryId: replacementId, type: "created", replacedByMemoryId: null },
+      {
+        memoryId: oldClaimId,
+        type: "replaced",
+        replacedByMemoryId: replacementId,
+      },
+    ]);
 
     const [replacement] = await db
       .select()
@@ -794,6 +820,46 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
       rejection = err;
     }
     expect(rejection).toBeInstanceOf(Error);
+  });
+
+  test("does not deadlock with a deletion of the source when claims were dropped", async () => {
+    const job = await seedChunk(scope, "Ada lives in Rome.");
+    const claimId = await insertClaim(scope, "Ada in Rome", "pending_review");
+    const payload = buildPayload(job, {
+      extractedClaims: [extracted(claimId, "c1", "Ada in Rome")],
+      droppedClaims: [
+        {
+          content: "Ada is in Rome",
+          kind: "fact",
+          reason: "duplicate",
+          ingestionId: job.ingestionId,
+          spanId: job.spanId,
+        },
+      ],
+    });
+    let commit: Promise<void> | undefined;
+    await db.transaction(async (tx) => {
+      // The locks of `SourceService.delete`, with the engine starting between
+      await tx
+        .select({ id: schema.sources.id })
+        .from(schema.sources)
+        .where(eq(schema.sources.id, job.sourceId))
+        .for("update");
+      commit = evaluateAndApplyMutations(payload);
+      commit.catch(() => {}); // Awaited below
+      await Bun.sleep(300);
+      await tx
+        .select({ id: schema.memoryClaims.id })
+        .from(schema.memoryClaims)
+        .where(eq(schema.memoryClaims.id, claimId))
+        .for("update");
+    });
+    await commit;
+    const dropped = await db
+      .select({ slice: schema.droppedClaims.ingestionChunkId })
+      .from(schema.droppedClaims)
+      .where(eq(schema.droppedClaims.ingestionId, job.ingestionId));
+    expect(dropped).toEqual([{ slice: job.spanId }]);
   });
 
   test("deleting a source cascades to its ingestions, chunks and claims", async () => {

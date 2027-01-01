@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   foreignKey,
@@ -20,6 +21,8 @@ import {
   chunkStatusEnum,
   claimKindEnum,
   claimStatusEnum,
+  droppedClaimReasonEnum,
+  memoryChangeTypeEnum,
   memoryRelationEnum,
   taskTypeEnum,
 } from "./enums";
@@ -127,6 +130,8 @@ export const ingestionChunks = pgTable(
       table.ingestionId,
       table.chunkId,
     ),
+    // Target of dropped_claims' (ingestion_chunk_id, source_id) composite FK
+    unique("ingestion_chunks_id_source_key").on(table.id, table.sourceId),
     index("ingestion_chunks_chunk_idx").on(table.chunkId),
     // Consolidation claims a source's pending slices
     index("ingestion_chunks_source_dream_status_idx").on(
@@ -172,6 +177,8 @@ export const memoryClaims = pgTable(
       .notNull()
       .default({}),
     embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
+    // Written by a user to correct another claim, so no source text supports it
+    isUserCorrection: boolean("is_user_correction").notNull().default(false),
 
     // Real-world occurrence time, when the source text states one
     occurredAt: timestamp("occurred_at", { withTimezone: true }),
@@ -292,6 +299,89 @@ export const memoryRelationships = pgTable(
       "memory_rel_tx_interval_check",
       sql`${table.txExpiredAt} IS NULL OR ${table.txExpiredAt} >= ${table.txCreatedAt}`,
     ),
+  ],
+);
+
+/**
+ * Memories the model proposed that were not saved, kept only to explain an
+ * ingestion. Never search them: nothing in the source supports them.
+ */
+export const droppedClaims = pgTable(
+  "dropped_claims",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id").notNull(),
+    workspaceId: uuid("workspace_id").notNull(),
+    sourceId: uuid("source_id").notNull(),
+    ingestionId: uuid("ingestion_id").notNull(),
+    // Null when the model did not name a slice it was given
+    ingestionChunkId: uuid("ingestion_chunk_id"),
+    content: text("content").notNull(),
+    kind: claimKindEnum("kind").notNull(),
+    reason: droppedClaimReasonEnum("reason").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index("dropped_claims_ingestion_idx").on(table.ingestionId),
+    index("dropped_claims_slice_idx").on(table.ingestionChunkId),
+    foreignKey({
+      name: "fk_dropped_claims_ingestion",
+      columns: [table.ingestionId, table.sourceId],
+      foreignColumns: [ingestions.id, ingestions.sourceId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "fk_dropped_claims_slice",
+      columns: [table.ingestionChunkId, table.sourceId],
+      foreignColumns: [ingestionChunks.id, ingestionChunks.sourceId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "fk_dropped_claims_source",
+      columns: [table.sourceId, table.workspaceId],
+      foreignColumns: [sources.id, sources.workspaceId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "fk_dropped_claims_workspace",
+      columns: [table.workspaceId, table.orgId],
+      foreignColumns: [workspaces.id, workspaces.orgId],
+    }).onDelete("cascade"),
+  ],
+);
+
+/**
+ * Log of what happened to memories, read by position. Write it only through
+ * `recordMemoryChanges`. It holds ids only, without a foreign key to the
+ * memory, so an entry outlives a deleted memory but none of its content.
+ */
+export const memoryChanges = pgTable(
+  "memory_changes",
+  {
+    position: bigint("position", { mode: "number" })
+      .primaryKey()
+      .generatedAlwaysAsIdentity(),
+    orgId: uuid("org_id").notNull(),
+    workspaceId: uuid("workspace_id").notNull(),
+    memoryId: uuid("memory_id").notNull(),
+    type: memoryChangeTypeEnum("type").notNull(),
+    // The new version, for `replaced`
+    replacedByMemoryId: uuid("replaced_by_memory_id"),
+    // Not `now()`, which is when the transaction began
+    changedAt: timestamp("changed_at", { withTimezone: true })
+      .default(sql`clock_timestamp()`)
+      .notNull(),
+  },
+  (table) => [
+    index("memory_changes_workspace_position_idx").on(
+      table.workspaceId,
+      table.position,
+    ),
+    index("memory_changes_changed_at_idx").on(table.changedAt),
+    foreignKey({
+      name: "fk_memory_changes_workspace",
+      columns: [table.workspaceId, table.orgId],
+      foreignColumns: [workspaces.id, workspaces.orgId],
+    }).onDelete("cascade"),
   ],
 );
 

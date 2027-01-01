@@ -59,3 +59,8 @@ export interface ConsolidationJobData {
 /** Debounce key of a source's dynamic consolidation job. */
 export const consolidationJobId = (workspaceId: string, sourceId: string) =>
   `dream:${workspaceId}:${sourceId}`;
+
+/** Writes the file of an `exports` row. */
+export interface ExportJobData {
+  exportId: string;
+}

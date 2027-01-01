@@ -1,5 +1,6 @@
 import { STORAGE_SWEEP_QUEUE } from "@whimsync/core";
 import { storageService } from "@whimsync/core/services";
+import { pruneMemoryChanges } from "@whimsync/db";
 import { Queue, Worker } from "bullmq";
 import { redisConnection } from "../config/redis";
 import { expireDueClaims } from "../mutations/claimLifecycle";
@@ -8,6 +9,7 @@ import { sweepOrphanedArtifacts } from "../storage/storageSweep";
 const HOUR_MS = 60 * 60 * 1000;
 const SCHEDULER_ID = "storage-sweep";
 const expirationJob = "expire-claims";
+const pruneJob = "prune-memory-changes";
 
 /** How often the sweep runs; 0 disables it. */
 const intervalMs = Number(process.env.STORAGE_SWEEP_INTERVAL_MS ?? 6 * HOUR_MS);
@@ -33,6 +35,11 @@ export const storageSweepWorker = new Worker(
     if (job.name === expirationJob) {
       const count = await expireDueClaims();
       if (count) console.log("[ClaimExpiry] Archived", count, "claims");
+      return;
+    }
+    if (job.name === pruneJob) {
+      const count = await pruneMemoryChanges();
+      if (count) console.log("[ChangeLog] Deleted", count, "old entries");
       return;
     }
     const started = Date.now();
@@ -74,6 +81,11 @@ export async function scheduleStorageSweep(): Promise<void> {
       { name: expirationJob },
     );
   else await storageSweepQueue.removeJobScheduler(expirationJob);
+  await storageSweepQueue.upsertJobScheduler(
+    pruneJob,
+    { every: 24 * HOUR_MS },
+    { name: pruneJob },
+  );
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
     await storageSweepQueue.removeJobScheduler(SCHEDULER_ID);
     console.log("[StorageSweep] Disabled (STORAGE_SWEEP_INTERVAL_MS <= 0).");

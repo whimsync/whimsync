@@ -22,7 +22,7 @@ bun run lint                                              # Lint with Biome
 
 ## 2. Process Lifecycle & Graceful Shutdown
 - **Runtime:** TypeScript running natively on Bun.
-- **Graceful Shutdown:** All worker instances (`chunkerWorker`, `consolidationWorker`, `storageSweepWorker`) and database connections must be cleanly closed inside `gracefulShutdown()` in `src/index.ts`. Never exit without closing BullMQ workers.
+- **Graceful Shutdown:** All worker instances (`chunkerWorker`, `consolidationWorker`, `storageSweepWorker`, `webhookWorker`, `exportWorker`) and database connections must be cleanly closed inside `gracefulShutdown()` in `src/index.ts`. Never exit without closing BullMQ workers.
 
 ---
 
@@ -59,7 +59,7 @@ All mutations and status transitions must resolve within a **single database tra
 2. **Status Transition:** Flip the unit's newly extracted claims from `pending_review` to `active`. Link each applied update's replacement claim (`replacementTempId`) to the superseded claim with an `UPDATES` edge.
 3. **Evidence Citations:** Insert character offset ranges (`startOffset`, `endOffset`, `excerpt`) into the `evidence` table linking active claims to the chunk (`chunk_id`).
 4. **Knowledge Graph:** Insert relationship edges into `memory_relationships` with `ON CONFLICT DO NOTHING` (duplicate active edges are rejected by a partial unique index), upsert entities by `(workspace_id, normalized_name)`, and insert quintuplets (`context`, `reason`) into `entity_relationships`.
-5. **Progress:** Mark the unit's `ingestion_chunks` slices `consolidated` (`markSpansConsolidated`) in the same transaction. The run then settles each ingestion's `dreaming_status` (`settleDreaming`).
+5. **Progress:** Mark the unit's `ingestion_chunks` slices `consolidated` (`markSpansConsolidated`) in the same transaction, save what was proposed but not kept in `dropped_claims` (never searchable), then log the changes with `recordMemoryChanges`, always last. The run then settles each ingestion's `dreaming_status` (`settleDreaming`).
 
 ---
 

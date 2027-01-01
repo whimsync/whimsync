@@ -1,6 +1,6 @@
 export * from "./chunkSearch";
 export * from "./claimSearch";
-export type { SearchFilters } from "./filters";
+export { metadataConditions, type SearchFilters } from "./filters";
 export * from "./ranking";
 export type { SearchResult } from "./results";
 export * from "./search";

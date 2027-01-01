@@ -1,27 +1,25 @@
 import { successResponse } from "../lib/apiResponse";
-import { UnauthorizedError } from "../lib/errors";
-import type { CreateMemorySchema, UploadMemorySchema } from "../schemas/memory";
+import { requireScope } from "../lib/requestScope";
+import type {
+  CorrectMemorySchema,
+  CreateMemoriesSchema,
+  CreateMemorySchema,
+  ForgetMemoriesSchema,
+  ForgetMemorySchema,
+  UploadMemorySchema,
+} from "../schemas/memory";
+import type {
+  IdParamSchema,
+  ListChangesSchema,
+  ListMemoriesSchema,
+} from "../schemas/read";
 import type { SearchSchema } from "../schemas/search";
+import { memoryChangeService } from "../services/memoryChangeService";
 import { memoryIngestService } from "../services/memoryIngestService";
+import { memoryLifecycleService } from "../services/memoryLifecycleService";
+import { memoryReadService } from "../services/memoryReadService";
 import { memorySearchService } from "../services/memorySearchService";
-import type { AppVariables, ValidatedContext } from "../types";
-
-/** Reads the identity, org and workspace attached by the guard chain. */
-function requireScope(c: {
-  get<K extends keyof AppVariables>(key: K): AppVariables[K];
-}) {
-  const user = c.get("user");
-  const orgId = c.get("orgId");
-  const workspace = c.get("workspace");
-
-  if (!user || !orgId || !workspace) {
-    throw new UnauthorizedError(
-      "Unauthorized: Missing identity, org or workspace context",
-    );
-  }
-
-  return { userId: user.id, orgId, workspaceId: workspace.id };
-}
+import type { ValidatedContext, ValidatedIdContext } from "../types";
 
 export class MemoryController {
   /**
@@ -57,6 +55,26 @@ export class MemoryController {
       },
       202,
     );
+  }
+
+  /** Many texts, with one result each (`POST /v1/memories/batch`). */
+  async ingestTexts(c: ValidatedContext<"json", typeof CreateMemoriesSchema>) {
+    const results = await memoryIngestService.ingestTexts(
+      requireScope(c),
+      c.req.valid("json").items,
+    );
+    return successResponse(c, "Batch processed", { results }, 202);
+  }
+
+  /** Retracts many memories (`POST /v1/memories/batch/forget`). */
+  async forgetMany(c: ValidatedContext<"json", typeof ForgetMemoriesSchema>) {
+    const { ids, reason } = c.req.valid("json");
+    const results = await memoryLifecycleService.forgetMany(
+      requireScope(c),
+      ids,
+      reason,
+    );
+    return successResponse(c, "Batch processed", { results });
   }
 
   /**
@@ -103,6 +121,62 @@ export class MemoryController {
     });
 
     return successResponse(c, "Search completed", data);
+  }
+
+  /** Lists memories, newest first (`GET /v1/memories`). */
+  async list(c: ValidatedContext<"query", typeof ListMemoriesSchema>) {
+    const { workspace: _, ...query } = c.req.valid("query");
+    const data = await memoryReadService.list(requireScope(c), query);
+    return successResponse(c, "Memories retrieved", data);
+  }
+
+  /** What changed since a time or cursor (`GET /v1/memories/changes`). */
+  async listChanges(c: ValidatedContext<"query", typeof ListChangesSchema>) {
+    const { workspace: _, ...query } = c.req.valid("query");
+    const data = await memoryChangeService.list(requireScope(c), query);
+    return successResponse(c, "Changes retrieved", data);
+  }
+
+  /** Opens one memory (`GET /v1/memories/:id`). */
+  async getById(c: ValidatedContext<"param", typeof IdParamSchema>) {
+    const { id } = c.req.valid("param");
+    const data = await memoryReadService.getById(requireScope(c), id);
+    return successResponse(c, "Memory retrieved", data);
+  }
+
+  /** The quotes behind a memory (`GET /v1/memories/:id/evidence`). */
+  async getEvidence(c: ValidatedContext<"param", typeof IdParamSchema>) {
+    const { id } = c.req.valid("param");
+    const evidence = await memoryReadService.getEvidence(requireScope(c), id);
+    return successResponse(c, "Evidence retrieved", { evidence });
+  }
+
+  /** All versions of a memory (`GET /v1/memories/:id/history`). */
+  async getHistory(c: ValidatedContext<"param", typeof IdParamSchema>) {
+    const { id } = c.req.valid("param");
+    const data = await memoryReadService.getHistory(requireScope(c), id);
+    return successResponse(c, "Memory history retrieved", data);
+  }
+
+  /** Replaces a memory with a corrected one (`PATCH /v1/memories/:id`). */
+  async correct(c: ValidatedIdContext<"json", typeof CorrectMemorySchema>) {
+    const { workspace: _, ...correction } = c.req.valid("json");
+    const data = await memoryLifecycleService.correct(
+      requireScope(c),
+      c.req.valid("param").id,
+      correction,
+    );
+    return successResponse(c, "Memory corrected", data);
+  }
+
+  /** Retracts a memory (`POST /v1/memories/:id/forget`). */
+  async forget(c: ValidatedIdContext<"json", typeof ForgetMemorySchema>) {
+    const data = await memoryLifecycleService.forget(
+      requireScope(c),
+      c.req.valid("param").id,
+      c.req.valid("json").reason,
+    );
+    return successResponse(c, "Memory forgotten", data);
   }
 }
 

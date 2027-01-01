@@ -87,6 +87,46 @@ export const memoryRelationEnum = pgEnum("memory_relation", [
   "EXTENDS",
 ]);
 
+// Why a memory proposed by the model was not saved
+export const droppedClaimReasonEnum = pgEnum("dropped_claim_reason", [
+  "unsupported",
+  "duplicate",
+]);
+
+export const memoryChangeTypeEnum = pgEnum("memory_change_type", [
+  "created",
+  "replaced",
+  "retracted",
+  "expired",
+  "deleted",
+]);
+
+// Mirrors WEBHOOK_EVENTS in packages/core
+export const webhookEventEnum = pgEnum("webhook_event", [
+  "ingestion.searchable",
+  "ingestion.memories_ready",
+  "ingestion.failed",
+  "memory.created",
+  "memory.replaced",
+  "memory.retracted",
+  "memory.expired",
+  "memory.deleted",
+]);
+
+export const webhookDeliveryStatusEnum = pgEnum("webhook_delivery_status", [
+  "pending",
+  "delivered",
+  "failed",
+  "cancelled",
+]);
+
+export const exportStatusEnum = pgEnum("export_status", [
+  "queued",
+  "running",
+  "completed",
+  "failed",
+]);
+
 export type OrgRole = (typeof orgRoleEnum.enumValues)[number];
 export type WorkspaceRole = (typeof workspaceRoleEnum.enumValues)[number];
 export type IngestionStatus = (typeof ingestionStatusEnum.enumValues)[number];
@@ -94,4 +134,5 @@ export type TaskType = (typeof taskTypeEnum.enumValues)[number];
 export type DreamingStatus = (typeof dreamingStatusEnum.enumValues)[number];
 export type ChunkDreamStatus = (typeof chunkDreamStatusEnum.enumValues)[number];
 export type ClaimKind = (typeof claimKindEnum.enumValues)[number];
+export type MemoryChangeType = (typeof memoryChangeTypeEnum.enumValues)[number];
 export type MemoryRelation = (typeof memoryRelationEnum.enumValues)[number];

@@ -73,6 +73,19 @@ Enum chunk_dream_status {
   failed
 }
 
+Enum dropped_claim_reason {
+  unsupported
+  duplicate
+}
+
+Enum memory_change_type {
+  created
+  replaced
+  retracted
+  expired
+  deleted
+}
+
 Enum ingestion_status {
   queued
   parsing
@@ -313,6 +326,7 @@ Table ingestion_chunks {
 
   indexes {
     (ingestion_id, chunk_id) [unique, name: 'ingestion_chunks_ingestion_chunk_key']
+    (id, source_id) [unique, name: 'ingestion_chunks_id_source_key']
     chunk_id [name: 'ingestion_chunks_chunk_idx']
     (source_id, dream_status) [name: 'ingestion_chunks_source_dream_status_idx']
   }
@@ -367,6 +381,7 @@ Table memory_claims {
   categories text[]
   metadata jsonb [not null, default: `'{}'::jsonb`, note: 'Propagated from sources.metadata for join-free retrieval filtering']
   embedding vector(768) [note: '768-dim Gemini embedding stored inline (auto-TOASTed in Postgres; replaces polymorphic vectors table)']
+  is_user_correction boolean [not null, default: false, note: 'Written by a user to correct another claim, so no source text supports it']
 
   occurred_at timestamptz [note: 'Real-world occurrence timestamp']
   forget_after timestamptz [note: 'Temporary claims stop being retrievable after this time (retrieval filters forget_after IS NULL OR forget_after > now())']
@@ -421,6 +436,43 @@ Table memory_relationships {
     - invalid_at IS NULL OR valid_at IS NULL OR invalid_at >= valid_at
     - tx_expired_at IS NULL OR tx_expired_at >= tx_created_at
   '''
+}
+
+Table dropped_claims {
+  id uuid [pk, not null, default: `gen_random_uuid()`]
+  org_id uuid [not null]
+  workspace_id uuid [not null]
+  source_id uuid [not null]
+  ingestion_id uuid [not null]
+  ingestion_chunk_id uuid [note: 'Null when the model did not name a slice it was given']
+  content text [not null]
+  kind claim_kind [not null]
+  reason dropped_claim_reason [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    ingestion_id [type: btree, name: 'dropped_claims_ingestion_idx']
+    ingestion_chunk_id [type: btree, name: 'dropped_claims_slice_idx']
+  }
+
+  Note: 'Memories the model proposed that were not saved, kept only to explain an ingestion. Never searched. Deleted with their ingestion.'
+}
+
+Table memory_changes {
+  position bigint [pk, increment, note: 'Increases in commit order within a workspace (recordMemoryChanges locks the log)']
+  org_id uuid [not null]
+  workspace_id uuid [not null]
+  memory_id uuid [not null, note: 'No foreign key: the entry outlives a deleted memory']
+  type memory_change_type [not null]
+  replaced_by_memory_id uuid [note: "The new version, for 'replaced'"]
+  changed_at timestamptz [not null, default: `clock_timestamp()`]
+
+  Indexes {
+    (workspace_id, position) [type: btree, name: 'memory_changes_workspace_position_idx']
+    changed_at [type: btree, name: 'memory_changes_changed_at_idx', note: 'Serves the deletion of old entries']
+  }
+
+  Note: 'Change log behind GET /v1/memories/changes. Holds ids only. Entries are deleted after 91 days.'
 }
 
 Table evidence {
@@ -517,6 +569,105 @@ Table entity_relationships {
 // Table Groups
 // ==========================================
 
+// ==========================================
+// 5. Webhooks
+// ==========================================
+
+Enum webhook_event {
+  "ingestion.searchable"
+  "ingestion.memories_ready"
+  "ingestion.failed"
+  "memory.created"
+  "memory.replaced"
+  "memory.retracted"
+  "memory.expired"
+  "memory.deleted"
+}
+
+Enum webhook_delivery_status {
+  pending
+  delivered
+  failed
+  cancelled
+}
+
+Table webhooks {
+  id uuid [pk, not null, default: `gen_random_uuid()`]
+  org_id uuid [not null]
+  workspace_id uuid [not null]
+  created_by_user_id text [note: 'ON DELETE SET NULL']
+  url text [not null]
+  events webhook_event[] [not null]
+  secret text [not null, note: 'Signs requests. Returned only on creation']
+  memory_position bigint [not null, note: 'Up to where memory_changes was turned into deliveries']
+  disabled_at timestamptz [note: 'Set when deliveries kept failing']
+  last_delivery_at timestamptz
+  last_error text [note: 'Null when the last delivery succeeded']
+  last_status_code integer
+  last_success_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (id, workspace_id) [unique, name: 'webhooks_id_ws_key']
+    (workspace_id, created_at) [type: btree, name: 'webhooks_workspace_idx']
+  }
+}
+
+Table webhook_deliveries {
+  id uuid [pk, not null, default: `gen_random_uuid()`, note: 'Also the event id that receivers see']
+  org_id uuid [not null]
+  workspace_id uuid [not null]
+  webhook_id uuid [not null, note: 'ON DELETE CASCADE']
+  type text [not null]
+  data jsonb [not null]
+  status webhook_delivery_status [not null, default: 'pending']
+  attempts integer [not null, default: 0]
+  next_attempt_at timestamptz [not null, default: `now()`]
+  created_at timestamptz [not null, default: `now()`]
+  completed_at timestamptz
+
+  Indexes {
+    webhook_id [type: btree, name: 'webhook_deliveries_webhook_idx']
+    (webhook_id, created_at) [type: btree, name: 'webhook_deliveries_pending_idx', note: "Partial: status = 'pending'"]
+    completed_at [type: btree, name: 'webhook_deliveries_completed_idx']
+  }
+
+  Note: 'Ingestion events are written by the trigger ingestion_webhook_events on ingestions, memory events by the worker from memory_changes.'
+}
+
+// ==========================================
+// 6. Exports
+// ==========================================
+
+Enum export_status {
+  queued
+  running
+  completed
+  failed
+}
+
+Table exports {
+  id uuid [pk, not null, default: `gen_random_uuid()`]
+  org_id uuid [not null]
+  workspace_id uuid [not null]
+  created_by_user_id text [note: 'ON DELETE SET NULL']
+  status export_status [not null, default: 'queued']
+  include_inactive boolean [not null, default: false, note: 'Also replaced, retracted and expired memories']
+  size_bytes bigint
+  memory_count integer
+  error_message text [note: 'Shown to users']
+  created_at timestamptz [not null, default: `now()`]
+  completed_at timestamptz
+  expires_at timestamptz [note: 'When the file is deleted']
+
+  Indexes {
+    workspace_id [unique, name: 'exports_unfinished_unique', note: "Partial: status IN ('queued', 'running')"]
+    created_at [type: btree, name: 'exports_created_idx']
+  }
+
+  Note: 'The file is in object storage: exports/{org_id}/{workspace_id}/{id}.jsonl'
+}
+
 TableGroup "Auth & Multi-Tenancy" [color: #3B82F6] {
   users
   orgs
@@ -575,6 +726,21 @@ Ref fk_claims_workspace: memory_claims.(workspace_id, org_id) > workspaces.(id, 
 Ref fk_memory_rel_workspace: memory_relationships.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
 Ref fk_memory_rel_source: memory_relationships.(source_claim_id, workspace_id) > memory_claims.(id, workspace_id) [delete: cascade]
 Ref fk_memory_rel_target: memory_relationships.(target_claim_id, workspace_id) > memory_claims.(id, workspace_id) [delete: cascade]
+
+// Dropped Claims & Change Log
+Ref fk_dropped_claims_slice: dropped_claims.(ingestion_chunk_id, source_id) > ingestion_chunks.(id, source_id) [delete: cascade]
+Ref fk_dropped_claims_ingestion: dropped_claims.(ingestion_id, source_id) > ingestions.(id, source_id) [delete: cascade]
+Ref fk_dropped_claims_source: dropped_claims.(source_id, workspace_id) > sources.(id, workspace_id) [delete: cascade]
+Ref fk_dropped_claims_workspace: dropped_claims.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
+Ref fk_memory_changes_workspace: memory_changes.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
+
+// Webhooks & Exports
+Ref fk_webhooks_workspace: webhooks.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
+Ref fk_webhooks_created_by: webhooks.created_by_user_id > users.id [delete: set null]
+Ref fk_webhook_deliveries_webhook: webhook_deliveries.(webhook_id, workspace_id) > webhooks.(id, workspace_id) [delete: cascade]
+Ref fk_webhook_deliveries_workspace: webhook_deliveries.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
+Ref fk_exports_workspace: exports.(workspace_id, org_id) > workspaces.(id, org_id) [delete: cascade]
+Ref fk_exports_created_by: exports.created_by_user_id > users.id [delete: set null]
 
 // Evidence Citations
 Ref fk_evidence_claim: evidence.claim_id > memory_claims.id [delete: cascade]

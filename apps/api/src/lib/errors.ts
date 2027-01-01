@@ -42,6 +42,12 @@ export class ServiceUnavailableError extends AppError {
   }
 }
 
+export class GoneError extends AppError {
+  constructor(message = "Gone") {
+    super(message, 410, "GONE");
+  }
+}
+
 export class ConflictError extends AppError {
   constructor(message = "Conflict") {
     super(message, 409, "CONFLICT");
