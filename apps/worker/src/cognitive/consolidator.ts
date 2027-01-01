@@ -195,18 +195,18 @@ export function resolveEvidence(
 
 /**
  * Clears `occurredAt` when the model echoes `processing_time`'s calendar date
- * for content whose text and summary never mention that year or date.
+ * for content whose text, summary, and read-only previous context never mention that year.
  */
 function sanitizeOccurredAt(
   occurredAt: string | null,
   now: Date | undefined,
-  sourceText: string,
+  dateSourceText: string,
 ): string | null {
   if (!occurredAt || !now) return occurredAt;
   const isoDay = now.toISOString().slice(0, 10);
   const year = isoDay.slice(0, 4);
   if (occurredAt.slice(0, 10) !== isoDay) return occurredAt;
-  if (sourceText.includes(year)) return occurredAt;
+  if (dateSourceText.includes(year)) return occurredAt;
   return null;
 }
 
@@ -214,14 +214,16 @@ export function groundedResult(
   result: CognitiveExtractionResult,
   chunks: DreamChunk[],
   now?: Date,
+  prevContext?: string | null,
 ) {
   const seen = new Set<string>();
   const ids = new Set<string>();
   const all = new Set(result.claims.map((c) => c.tempId));
   if (all.size !== result.claims.length) throw Error("Duplicate claim tempId");
-  const sourceText = chunks
-    .map((c) => `${c.text}\n${c.context?.summary ?? ""}`)
-    .join("\n");
+  const dateSourceText = [
+    ...chunks.map((c) => `${c.text}\n${c.context?.summary ?? ""}`),
+    prevContext ?? "",
+  ].join("\n");
   const stats = new Map<string, IngestionStats>();
   const single =
     new Set(chunks.map((c) => c.ingestionId)).size === 1
@@ -261,7 +263,7 @@ export function groundedResult(
     row.acceptedClaims++;
     claims.push({
       ...claim,
-      occurredAt: sanitizeOccurredAt(claim.occurredAt, now, sourceText),
+      occurredAt: sanitizeOccurredAt(claim.occurredAt, now, dateSourceText),
       evidence: valid.map((e) => ({
         chunkIndex: e.chunk?.index ?? 0,
         excerpt: e.resolved.excerpt,
@@ -322,7 +324,12 @@ export async function consolidateUnit(
         usage = u;
       },
     });
-    const grounded = groundedResult(result, unit.chunks, now);
+    const grounded = groundedResult(
+      result,
+      unit.chunks,
+      now,
+      unit.prevContext?.text,
+    );
     return {
       unit,
       candidates,

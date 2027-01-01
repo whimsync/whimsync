@@ -908,6 +908,29 @@ describe("pipeline", () => {
       now,
     );
     expect(kept.result.claims[0]?.occurredAt).toBe("2027-01-01T00:00:00.000Z");
+
+    const fromPrev = groundedResult(
+      {
+        claims: [
+          {
+            ...baseClaim,
+            tempId: "prev_date",
+            content: "Craig finished the quiz on January 1, 2027.",
+            occurredAt: "2027-01-01T00:00:00.000Z",
+            evidence: [{ chunkIndex: 0, excerpt: "finished the quiz" }],
+          },
+        ],
+        memoryRelationships: [],
+        entityRelationships: [],
+        mutations: [],
+      },
+      [{ id: "c0", index: 0, text: "Craig finished the quiz." }],
+      now,
+      "Session date: January 1, 2027.",
+    );
+    expect(fromPrev.result.claims[0]?.occurredAt).toBe(
+      "2027-01-01T00:00:00.000Z",
+    );
   });
 
   test("splits ellipsis-joined excerpts into separate verbatim spans", () => {
