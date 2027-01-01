@@ -948,5 +948,35 @@ describe("pipeline", () => {
       "I took Luna from the shelter",
       "Max is already old, he is 8 years old.",
     ]);
+
+    const partialChunks: DreamChunk[] = [
+      { id: "c0", index: 0, text: "Alice discussed the certification." },
+    ];
+    for (const excerpt of [
+      "Alice discussed the certification ... Alice passed the final examination",
+      "Alice discussed the certification ... and passed",
+    ]) {
+      const rejected = groundedResult(
+        {
+          claims: [
+            {
+              tempId: "t2",
+              content: "Alice passed the certification.",
+              kind: "fact",
+              confidence: 0.9,
+              categories: [],
+              occurredAt: null,
+              forgetAfter: null,
+              evidence: [{ chunkIndex: 0, excerpt }],
+            },
+          ],
+          memoryRelationships: [],
+          entityRelationships: [],
+          mutations: [],
+        },
+        partialChunks,
+      );
+      expect(rejected.result.claims).toHaveLength(0);
+    }
   });
 });

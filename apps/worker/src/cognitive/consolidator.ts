@@ -126,12 +126,16 @@ function resolveExcerpt(
     ];
   }
   // Models sometimes shorten multi-sentence verbatim quotes with `...`.
-  // Recover only contiguous segments that match uniquely in a chunk.
+  // Recover only when every non-empty segment meets the minimum length and matches uniquely.
   const parts = ev.excerpt
     .split(ELLIPSIS_RE)
     .map((p) => p.trim())
-    .filter((p) => p.length >= MIN_ELLIPSIS_SEGMENT_CHARS);
-  if (parts.length >= 2 && parts.length <= MAX_ELLIPSIS_SEGMENTS) {
+    .filter(Boolean);
+  if (
+    parts.length >= 2 &&
+    parts.length <= MAX_ELLIPSIS_SEGMENTS &&
+    parts.every((p) => p.length >= MIN_ELLIPSIS_SEGMENT_CHARS)
+  ) {
     const recovered = parts.flatMap((part) => {
       const hit = match(ev.chunkIndex, part);
       if (!hit) return [];
@@ -150,7 +154,7 @@ function resolveExcerpt(
         },
       ];
     });
-    if (recovered.length > 0) return recovered;
+    if (recovered.length === parts.length) return recovered;
   }
   return [
     {
