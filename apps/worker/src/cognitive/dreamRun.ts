@@ -253,10 +253,10 @@ export async function runConsolidation(
         .filter((c) => c.sourceType === "inline_text")
         .map((c) => c.ingestionId),
     );
-    const latestPriorInline = [...history]
+    const latestInline = [...history]
       .reverse()
-      .find((h) => h.type === "inline_text" && !inlineIds.has(h.id));
-    const previousSummary = (latestPriorInline?.summary ?? "").slice(0, 3500);
+      .find((h) => h.type === "inline_text");
+    const previousSummary = (latestInline?.summary ?? "").slice(0, 3500);
     const { units, analysis, filter, ingestions } = await prepareRun(
       {
         chunks: rawChunks,

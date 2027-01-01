@@ -120,6 +120,38 @@ test("inline ingestions roll previousSummary forward while file ingestions stay 
   expect(retry.analysis.summaries.size).toBe(0);
 });
 
+test("retrying an older cached inline ingestion does not rewind the latest rolling baseline", async () => {
+  const seen: { text: string; prior?: string }[] = [];
+  const run = await prepareRun(
+    {
+      chunks: [
+        { id: "c0", index: 0, text: "turn A", ingestionId: "A" },
+        { id: "c1", index: 1, text: "turn C", ingestionId: "C" },
+      ],
+      inlineIds: new Set(["A", "C"]),
+      previousSummary: "summary(A+B)",
+      cached: new Map([
+        ["A", { summary: "summary(A)", contentType: "conversation" }],
+      ]),
+    },
+    config,
+    {
+      summarize: async (text, _cfg, _usage, previousSummary) => {
+        seen.push({ text, prior: previousSummary });
+        return {
+          summary: `${previousSummary} + ${text}`,
+          contentType: "conversation",
+        };
+      },
+      jev,
+    },
+  );
+  expect(seen).toEqual([{ text: "turn C", prior: "summary(A+B)" }]);
+  expect(run.analysis.summaries.get("C")?.summary).toBe(
+    "summary(A+B) + turn C",
+  );
+});
+
 test("legacy summaries reuse the text without guessing a guide", async () => {
   const result = await prepareRun(
     {

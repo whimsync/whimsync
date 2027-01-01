@@ -34,6 +34,7 @@ export async function prepareRun(
     groups.set(id, group);
   }
   let prior = (input.previousSummary ?? "").slice(0, 3500);
+  const hasPriorBaseline = Boolean(prior);
   for (const [id, group] of groups) {
     if (!config.summary.enabled) break;
     const inline = input.inlineIds?.has(id) ?? id === "input";
@@ -53,7 +54,8 @@ export async function prepareRun(
       if (summary)
         for (const c of group)
           c.context = { ...context, summary, inline: true };
-      if (context?.summary) prior = context.summary.slice(0, 3500);
+      if (context?.summary && (!cached || !hasPriorBaseline))
+        prior = context.summary.slice(0, 3500);
     } else if (context?.summary) {
       for (const c of group) c.context = { ...context };
     }
