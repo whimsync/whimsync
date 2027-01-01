@@ -27,7 +27,11 @@ import {
   type UnitOutcome,
 } from "./consolidator";
 import type { DreamChunk } from "./noiseGate";
-import { prepareRun } from "./prepareRun";
+import {
+  joinSummaryParts,
+  prepareRun,
+  resolvePreviousInlineSummary,
+} from "./prepareRun";
 import { bm25QueryTextFromChunks } from "./retrieval";
 
 /**
@@ -253,10 +257,10 @@ export async function runConsolidation(
         .filter((c) => c.sourceType === "inline_text")
         .map((c) => c.ingestionId),
     );
-    const latestInline = [...history]
-      .reverse()
-      .find((h) => h.type === "inline_text");
-    const previousSummary = (latestInline?.summary ?? "").slice(0, 3500);
+    const { previousSummary, isLegacy } = resolvePreviousInlineSummary(
+      history,
+      source.summary,
+    );
     const { units, analysis, filter, ingestions } = await prepareRun(
       {
         chunks: rawChunks,
@@ -300,25 +304,27 @@ export async function runConsolidation(
             for (const [id, ctx] of updates) merged.set(id, ctx.summary);
             const fileSummaries: string[] = [];
             let latestInlineSummary: string | null = null;
+            let hasNewInlineSummary = false;
             for (const [id, text] of merged) {
               if (typeById.get(id) === "inline_text") {
                 latestInlineSummary = text;
+                if (updates.has(id)) hasNewInlineSummary = true;
               } else {
                 fileSummaries.push(text);
               }
             }
+            const inlineSummary =
+              isLegacy && !hasNewInlineSummary && previousSummary
+                ? previousSummary
+                : latestInlineSummary;
             const parts = [
-              ...(latestInlineSummary ? [latestInlineSummary] : []),
+              ...(inlineSummary ? [inlineSummary] : []),
               ...fileSummaries,
             ];
-            const perItem = Math.max(
-              1,
-              Math.floor(6000 / Math.max(1, parts.length)),
-            );
             await tx
               .update(schema.sources)
               .set({
-                summary: parts.map((p) => p.slice(0, perItem)).join("\n\n"),
+                summary: joinSummaryParts(parts),
               })
               .where(scope);
           });

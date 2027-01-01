@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { resolveDreamingConfig } from "@whimsync/core";
-import { prepareRun } from "../cognitive/prepareRun";
+import {
+  prepareRun,
+  resolvePreviousInlineSummary,
+} from "../cognitive/prepareRun";
 import { buildCognitiveExtractionPrompt } from "../prompts/prompts";
 import type { JevCaller } from "../services/jevClient";
 
@@ -150,6 +153,48 @@ test("retrying an older cached inline ingestion does not rewind the latest rolli
   expect(run.analysis.summaries.get("C")?.summary).toBe(
     "summary(A+B) + turn C",
   );
+});
+
+test("resolvePreviousInlineSummary combines legacy multi-inline baselines without touching rolling sources", () => {
+  const history = [
+    { type: "inline_text", summary: "Alice joined Acme." },
+    { type: "file", summary: "Company handbook." },
+    { type: "inline_text", summary: "Bob moved to Berlin." },
+  ];
+  // Legacy sources stored all ingestion summaries concatenated in history order.
+  expect(
+    resolvePreviousInlineSummary(
+      history,
+      "Alice joined Acme.\n\nCompany handbook.\n\nBob moved to Berlin.",
+    ),
+  ).toEqual({
+    previousSummary: "Alice joined Acme.\n\nBob moved to Berlin.",
+    isLegacy: true,
+  });
+  // Rolling sources store only the latest inline summary plus file summaries.
+  expect(
+    resolvePreviousInlineSummary(
+      history,
+      "Bob moved to Berlin.\n\nCompany handbook.",
+    ),
+  ).toEqual({
+    previousSummary: "Bob moved to Berlin.",
+    isLegacy: false,
+  });
+  // Oversized legacy summaries stay within 3500 chars while preserving every entry.
+  const s1 = `FIRST:${"a".repeat(2500)}`;
+  const s2 = `SECOND:${"b".repeat(2500)}`;
+  const long = resolvePreviousInlineSummary(
+    [
+      { type: "inline_text", summary: s1 },
+      { type: "inline_text", summary: s2 },
+    ],
+    `${s1}\n\n${s2}`,
+  );
+  expect(long.isLegacy).toBe(true);
+  expect(long.previousSummary.length).toBeLessThanOrEqual(3500);
+  expect(long.previousSummary).toContain("FIRST:");
+  expect(long.previousSummary).toContain("SECOND:");
 });
 
 test("legacy summaries reuse the text without guessing a guide", async () => {
