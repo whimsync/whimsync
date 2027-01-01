@@ -18,7 +18,10 @@ import {
 export class MarkdownHeaderSplitter {
   splitText(markdown: string): HeaderSplitSection[] {
     const lines = markdown.split(/\r?\n/);
-    const sections: HeaderSplitSection[] = [];
+    const sections: Array<{
+      section: HeaderSplitSection;
+      headingOnly: boolean;
+    }> = [];
 
     // Header stack stores current hierarchical path: { level, heading }
     let headerStack: Array<{ level: number; heading: string }> = [];
@@ -29,13 +32,17 @@ export class MarkdownHeaderSplitter {
       if (currentLines.length > 0) {
         const text = currentLines.join("\n").trim();
         if (text) {
+          const ownHeading = headerStack[headerStack.length - 1]?.heading;
           sections.push({
-            content: text,
-            headingPath:
-              headerStack.length > 0
-                ? headerStack.map((h) => h.heading).join(" > ")
-                : null,
-            headings: headerStack.map((h) => h.heading),
+            section: {
+              content: text,
+              headingPath:
+                headerStack.length > 0
+                  ? headerStack.map((h) => h.heading).join(" > ")
+                  : null,
+              headings: headerStack.map((h) => h.heading),
+            },
+            headingOnly: ownHeading !== undefined && text === ownHeading,
           });
         }
         currentLines = [];
@@ -78,7 +85,13 @@ export class MarkdownHeaderSplitter {
     }
 
     flushSection();
-    return sections;
+    // Skip standalone heading-only sections (consecutive or trailing headings
+    // with no body text) while keeping their hierarchy on child sections. If the
+    // entire document consists solely of headings, keep them so input isn't lost.
+    const withBody = sections.filter((entry) => !entry.headingOnly);
+    return (withBody.length > 0 ? withBody : sections).map(
+      (entry) => entry.section,
+    );
   }
 }
 

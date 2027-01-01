@@ -124,6 +124,7 @@ export async function loadRanked(
 
   const groups = groupByScore(scores);
   const accepted: SearchResult[] = [];
+  const seenChunkTexts = new Set<string>();
   let groupIndex = 0;
 
   while (accepted.length < params.limit && groupIndex < groups.length) {
@@ -192,7 +193,16 @@ export async function loadRanked(
           // Keeps the order stable between identical requests
           a.id.localeCompare(b.id),
       );
-    accepted.push(...scored);
+    for (const row of scored) {
+      if (row.type === "chunk") {
+        // Dedup only within the same source so distinct sources with separate
+        // metadata/dates never mask one another.
+        const key = `${row.sourceId}\0${row.content.trim()}`;
+        if (seenChunkTexts.has(key)) continue;
+        seenChunkTexts.add(key);
+      }
+      accepted.push(row);
+    }
   }
 
   return accepted.slice(0, params.limit);

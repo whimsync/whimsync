@@ -651,4 +651,41 @@ describe("Size limits and section boundaries", () => {
     expect(notes).toHaveLength(2);
     expect(body(notes[0])).not.toContain("Second note.");
   });
+
+  it("skips standalone heading-only sections while preserving parent headingPath and exact offsets", async () => {
+    const source = [
+      "### Parent Section",
+      "",
+      "#### Child One",
+      "First subsection body text.",
+      "",
+      "### Empty Sibling",
+      "",
+      "### Final Section",
+      "Final body text.",
+      "",
+      "### Trailing Empty Heading",
+    ].join("\n");
+    const chunks = calculateChunkOffsets(
+      source,
+      await splitMarkdownContent(source, 600),
+    );
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].headingPath).toBe("### Parent Section > #### Child One");
+    expect(chunks[0].text).toContain("First subsection body text.");
+    expect(chunks[1].headingPath).toBe("### Final Section");
+    expect(chunks[1].text).toContain("Final body text.");
+    for (const chunk of chunks) {
+      expect(chunk.offsetsApproximate).toBe(false);
+      expect(
+        source.slice(chunk.chunkStartOffset ?? -1, chunk.chunkEndOffset ?? -1),
+      ).toBe(body(chunk));
+    }
+  });
+
+  it("keeps headings when a document has no body text at all", async () => {
+    const chunks = await splitMarkdownContent("# Only A Heading", 600);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].text).toBe("# Only A Heading");
+  });
 });

@@ -366,6 +366,18 @@ describe("outdated facts in chunks", () => {
     expect(results.map((r) => r.id)).toEqual([next]);
   });
 
+  test("deduplicates identical chunk texts keeping the highest-ranked copy and refilling the limit", async () => {
+    const ws = await seedWorkspace();
+    const best = await ws.addChunk("Repeated boilerplate", 0.95);
+    await ws.addChunk("  Repeated boilerplate  ", 0.9);
+    await ws.addChunk("Repeated boilerplate", 0.85);
+    const claim = await ws.addClaim("Repeated boilerplate", 0.8);
+    const next = await ws.addChunk("Distinct follow-up", 0.75);
+
+    const { results } = await ws.search({ limit: 3 });
+    expect(results.map((r) => r.id)).toEqual([best, claim, next]);
+  });
+
   test("reuses precomputed distances and still computes missing ones", async () => {
     const ws = await seedWorkspace();
     const fromVector = await ws.addClaim("alpha", 0.2);

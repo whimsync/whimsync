@@ -6,7 +6,10 @@ import {
   SummaryJsonSchema,
 } from "@whimsync/core";
 import { buildExtractionUnits } from "../cognitive/contextPrep";
-import { buildCognitiveExtractionPrompt } from "../prompts/prompts";
+import {
+  buildCognitiveExtractionPrompt,
+  systemInstructionFor,
+} from "../prompts/prompts";
 import { getAiClient } from "../services/aiClient";
 import { structuredInference } from "../services/structuredInference";
 
@@ -194,6 +197,20 @@ test("Gemini thinkingConfig maps minimal to thinkingLevel and restricts thinking
     expect(prompt.indexOf("context:\n")).toBeGreaterThanOrEqual(0);
     expect(prompt.indexOf("processing_time:\n")).toBeGreaterThan(
       prompt.indexOf("context:\n"),
+    );
+
+    const sys = systemInstructionFor(
+      [{ index: 0, contentType: "conversation", summary: "" }],
+      true,
+    );
+    expect(sys).toContain(
+      "most recent occurrence strictly before the session date",
+    );
+    expect(sys).toContain(
+      "never for absence from later passages, redundancy, fulfilled goals, replaced plans/deadlines",
+    );
+    expect(sys).toContain(
+      "Keep the occasion/reason and concrete named details",
     );
 
     await expect(
