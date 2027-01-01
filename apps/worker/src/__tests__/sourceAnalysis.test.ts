@@ -195,6 +195,22 @@ test("resolvePreviousInlineSummary combines legacy multi-inline baselines withou
   expect(long.previousSummary.length).toBeLessThanOrEqual(3500);
   expect(long.previousSummary).toContain("FIRST:");
   expect(long.previousSummary).toContain("SECOND:");
+
+  // When older ingestion A is retried after B and writes cumulative summary(B+A)
+  // to sources.summary, pick A (matching sources.summary) rather than newer row B.
+  expect(
+    resolvePreviousInlineSummary(
+      [
+        { type: "inline_text", summary: "summary(B+A)" },
+        { type: "inline_text", summary: "summary(B)" },
+        { type: "file", summary: "handbook.pdf" },
+      ],
+      "summary(B+A)\n\nhandbook.pdf",
+    ),
+  ).toEqual({
+    previousSummary: "summary(B+A)",
+    isLegacy: false,
+  });
 });
 
 test("legacy summaries reuse the text without guessing a guide", async () => {

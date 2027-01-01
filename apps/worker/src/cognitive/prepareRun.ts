@@ -34,6 +34,22 @@ export function resolvePreviousInlineSummary(
       isLegacy: false,
     };
   }
+  const fileSummaries = history
+    .filter((h) => h.type !== "inline_text" && h.summary)
+    .map((h) => h.summary as string);
+  if (sourceSummary) {
+    // Prefer the inline summary currently reflected in `sources.summary` so a
+    // newer cumulative summary saved onto an older retried row is never lost.
+    for (let i = inlineSummaries.length - 1; i >= 0; i--) {
+      const candidate = inlineSummaries[i] as string;
+      if (sourceSummary === joinSummaryParts([candidate, ...fileSummaries])) {
+        return {
+          previousSummary: candidate.slice(0, 3500),
+          isLegacy: false,
+        };
+      }
+    }
+  }
   const allSummaries = history
     .filter((h) => h.summary)
     .map((h) => h.summary as string);

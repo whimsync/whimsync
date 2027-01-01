@@ -257,7 +257,7 @@ export async function runConsolidation(
         .filter((c) => c.sourceType === "inline_text")
         .map((c) => c.ingestionId),
     );
-    const { previousSummary, isLegacy } = resolvePreviousInlineSummary(
+    const { previousSummary } = resolvePreviousInlineSummary(
       history,
       source.summary,
     );
@@ -303,20 +303,21 @@ export async function runConsolidation(
             for (const [id, ctx] of cached) merged.set(id, ctx.summary);
             for (const [id, ctx] of updates) merged.set(id, ctx.summary);
             const fileSummaries: string[] = [];
-            let latestInlineSummary: string | null = null;
-            let hasNewInlineSummary = false;
+            let latestUpdatedInline: string | null = null;
             for (const [id, text] of merged) {
-              if (typeById.get(id) === "inline_text") {
-                latestInlineSummary = text;
-                if (updates.has(id)) hasNewInlineSummary = true;
-              } else {
+              if (typeById.get(id) !== "inline_text") {
                 fileSummaries.push(text);
               }
             }
+            for (const [id, ctx] of updates) {
+              if (typeById.get(id) === "inline_text") {
+                latestUpdatedInline = ctx.summary;
+              }
+            }
+            // Keep the baseline resolved from `sources.summary` when this save
+            // only adds file summaries so neither legacy nor retried-row baselines regress.
             const inlineSummary =
-              isLegacy && !hasNewInlineSummary && previousSummary
-                ? previousSummary
-                : latestInlineSummary;
+              latestUpdatedInline ?? (previousSummary || null);
             const parts = [
               ...(inlineSummary ? [inlineSummary] : []),
               ...fileSummaries,
