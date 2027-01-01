@@ -33,9 +33,10 @@ export async function prepareRun(
     group.push({ ...c });
     groups.set(id, group);
   }
-  let prior = input.previousSummary ?? "";
+  let prior = (input.previousSummary ?? "").slice(0, 3500);
   for (const [id, group] of groups) {
     if (!config.summary.enabled) break;
+    const inline = input.inlineIds?.has(id) ?? id === "input";
     const cached = input.cached?.get(id);
     const context =
       cached ??
@@ -44,14 +45,18 @@ export async function prepareRun(
         config.summary,
         analysis,
         deps.summarize,
+        inline && prior ? prior : undefined,
       ));
     if (context && !cached) analysis.summaries.set(id, context);
-    const inline = input.inlineIds?.has(id) ?? id === "input";
-    const summary = [inline ? prior : "", context?.summary]
-      .filter(Boolean)
-      .join("\n\n");
-    if (summary) for (const c of group) c.context = { ...context, summary };
-    if (inline) prior = summary.slice(-1800);
+    if (inline) {
+      const summary = context?.summary ?? prior;
+      if (summary)
+        for (const c of group)
+          c.context = { ...context, summary, inline: true };
+      if (context?.summary) prior = context.summary.slice(0, 3500);
+    } else if (context?.summary) {
+      for (const c of group) c.context = { ...context };
+    }
   }
   if (analysis.summaries.size) await input.save?.(analysis.summaries);
   analysis.preparationMs = Math.round(performance.now() - started);

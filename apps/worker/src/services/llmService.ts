@@ -39,6 +39,7 @@ export async function executeStructuredExtraction(
     model,
     provider: options.provider,
     reasoning: options.reasoning,
+    thinkingBudget: options.thinkingBudget,
     system: systemInstructionFor(
       options.sourceContexts,
       candidateClaims.length > 0,

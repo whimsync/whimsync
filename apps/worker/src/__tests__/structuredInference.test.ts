@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
+import { type GenerateContentConfig, ThinkingLevel } from "@google/genai";
 import {
   CognitiveExtractionResultJsonSchema,
   resolveDreamingConfig,
   SummaryJsonSchema,
 } from "@whimsync/core";
 import { buildExtractionUnits } from "../cognitive/contextPrep";
+import { buildCognitiveExtractionPrompt } from "../prompts/prompts";
+import { getAiClient } from "../services/aiClient";
 import { structuredInference } from "../services/structuredInference";
 
 test("adaptive packing estimates qualified bytes, preserves oversized chunks and respects explicit chunk limits", () => {
@@ -23,7 +26,7 @@ test("adaptive packing estimates qualified bytes, preserves oversized chunks and
   }));
   function packed(limit?: string) {
     const { context } = resolveDreamingConfig({
-      DREAM_CONTEXT_TARGET_TOKENS: "10",
+      DREAM_CONTEXT_TARGET_TOKENS: "14",
       DREAM_CONTEXT_MAX_GROUP_CHUNKS: limit,
     });
     return buildExtractionUnits({ chunks, decisions }, context).map((u) =>
@@ -121,5 +124,97 @@ test("stage-specific provider configuration and structured responses", async () 
       if (old[index] === undefined) delete process.env[key];
       else process.env[key] = old[index];
     }
+  }
+});
+
+test("Gemini thinkingConfig maps minimal to thinkingLevel and restricts thinkingBudget to legacy models", async () => {
+  expect(() =>
+    resolveDreamingConfig({
+      DREAM_CONSOLIDATION_PROVIDER: "openai",
+      DREAM_CONSOLIDATION_THINKING_BUDGET: "1024",
+    }),
+  ).toThrow("only supported for Gemini 2.5");
+  expect(() =>
+    resolveDreamingConfig({
+      DREAM_CONSOLIDATION_PROVIDER: "gemini",
+      DREAM_CONSOLIDATION_REASONING: "low",
+      DREAM_CONSOLIDATION_THINKING_BUDGET: "1024",
+    }),
+  ).toThrow("cannot be combined");
+  expect(() =>
+    resolveDreamingConfig({
+      DREAM_CONSOLIDATION_PROVIDER: "anthropic",
+      DREAM_CONSOLIDATION_REASONING: "minimal",
+    }),
+  ).toThrow("Anthropic does not support");
+
+  const cfgMinimal = resolveDreamingConfig({
+    DREAM_CONSOLIDATION_PROVIDER: "gemini",
+    DREAM_CONSOLIDATION_MODEL: "gemini-3.1-flash-lite",
+    DREAM_CONSOLIDATION_REASONING: "minimal",
+  });
+  const cfgBudget = resolveDreamingConfig({
+    DREAM_CONSOLIDATION_PROVIDER: "gemini",
+    DREAM_CONSOLIDATION_MODEL: "gemini-2.5-flash",
+    DREAM_CONSOLIDATION_THINKING_BUDGET: "1024",
+  });
+  expect(cfgBudget.consolidation.thinkingBudget).toBe(1024);
+
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = prevKey ?? "test-gemini";
+  const models = getAiClient().models;
+  const origGenerate = models.generateContent;
+  const seen: (GenerateContentConfig | undefined)[] = [];
+  models.generateContent = (async (req) => {
+    seen.push(req.config);
+    return {
+      text: '{"claims":[]}',
+      candidates: [{ finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+    };
+  }) as typeof models.generateContent;
+  try {
+    const base = {
+      system: "instructions",
+      input: "source",
+      schema: CognitiveExtractionResultJsonSchema,
+      maxOutputTokens: 32768,
+    };
+    await structuredInference({ ...base, ...cfgMinimal.consolidation });
+    await structuredInference({ ...base, ...cfgBudget.consolidation });
+    expect(seen[0]?.thinkingConfig).toEqual({
+      thinkingLevel: ThinkingLevel.MINIMAL,
+    });
+    expect(seen[1]?.thinkingConfig).toEqual({ thinkingBudget: 1024 });
+
+    const prompt = buildCognitiveExtractionPrompt("passage", [], {
+      sourceContexts: [{ index: 0, summary: "summary text", inline: true }],
+      now: new Date("2027-01-01T00:00:00.000Z"),
+    });
+    expect(prompt.indexOf("context:\n")).toBeGreaterThanOrEqual(0);
+    expect(prompt.indexOf("processing_time:\n")).toBeGreaterThan(
+      prompt.indexOf("context:\n"),
+    );
+
+    await expect(
+      structuredInference({
+        ...base,
+        provider: "gemini",
+        model: "gemini-3.1-flash-lite",
+        thinkingBudget: 1024,
+      }),
+    ).rejects.toThrow("does not support thinkingBudget");
+    await expect(
+      structuredInference({
+        ...base,
+        provider: "gemini",
+        model: "gemini-helium",
+        thinkingBudget: 1024,
+      }),
+    ).rejects.toThrow("does not support thinkingBudget");
+  } finally {
+    models.generateContent = origGenerate;
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
   }
 });

@@ -68,18 +68,23 @@ test("one full summary before Jev for 807 file spans, with no model-selected ind
   ).toContain("Acme and Ada");
 });
 
-test("inline and file ingestions each get one independent call and cached retries get none", async () => {
+test("inline ingestions roll previousSummary forward while file ingestions stay independent", async () => {
   const input = {
     chunks: chunks
       .slice(0, 3)
       .map((c, index) => ({ ...c, ingestionId: String(index) })),
     inlineIds: new Set(["0", "1"]),
   };
-  const seen: string[] = [];
-  const summarize = async (text: string) => {
-    seen.push(text);
+  const seen: { text: string; prior?: string }[] = [];
+  const summarize = async (
+    text: string,
+    _cfg: unknown,
+    _usage: unknown,
+    previousSummary?: string,
+  ) => {
+    seen.push({ text, prior: previousSummary });
     return {
-      summary: text,
+      summary: previousSummary ? `${previousSummary} + ${text}` : text,
       contentType: text === "entry 2" ? "organizational" : "conversation",
     };
   };
@@ -89,12 +94,28 @@ test("inline and file ingestions each get one independent call and cached retrie
     config,
     { summarize, jev },
   );
-  expect(seen).toEqual(["entry 0", "entry 1", "entry 2"]);
-  expect(retry.units[0].chunks[1].context?.summary).toBe("entry 0\n\nentry 1");
+  expect(seen).toEqual([
+    { text: "entry 0", prior: undefined },
+    { text: "entry 1", prior: "entry 0" },
+    { text: "entry 2", prior: undefined },
+  ]);
+  expect(retry.units[0].chunks[1].context).toEqual({
+    summary: "entry 0 + entry 1",
+    contentType: "conversation",
+    inline: true,
+  });
   expect(retry.units[1].chunks[0].context).toEqual({
     summary: "entry 2",
     contentType: "organizational",
   });
+  // Extraction prompt sends only the latest rolling inline summary, not both intermediate copies.
+  const prompt = buildCognitiveExtractionPrompt("original", [], {
+    sourceContexts: retry.units[0].chunks.map((c) => ({
+      index: c.index,
+      ...(c.context ?? { summary: "" }),
+    })),
+  });
+  expect(prompt).toContain('context:\n["entry 0 + entry 1"]');
   expect(retry.ingestions).toEqual(first.ingestions);
   expect(retry.analysis.summaries.size).toBe(0);
 });

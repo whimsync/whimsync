@@ -28,7 +28,7 @@ import {
 } from "./consolidator";
 import type { DreamChunk } from "./noiseGate";
 import { prepareRun } from "./prepareRun";
-import { bm25QueryTextFromChunks, meanPoolNormalized } from "./retrieval";
+import { bm25QueryTextFromChunks } from "./retrieval";
 
 /**
  * One consolidation run for a source (Stage 4, DB side):
@@ -51,17 +51,20 @@ export interface DreamRunSummary {
 
 export class DreamRunError extends Error {}
 
-/** Postgres retriever for one unit, reusing Stage 3 `chunks.embedding` when present. */
+/** Postgres retriever for one unit, querying each Stage 3 chunk embedding independently. */
 export function postgresRetriever(
   data: Pick<ConsolidationJobData, "workspaceId" | "sourceId">,
   retrieval: DreamingConfig["retrieval"],
 ): DreamDeps["retrieve"] {
   return async (unit, queryText) => {
-    // A partial slice has no embedding of its own: embed the unit's text
-    const pooled = unit.chunks.every((c) => c.embedding)
-      ? meanPoolNormalized(unit.chunks.map((c) => c.embedding))
+    const chunkEmbeddings = unit.chunks.every(
+      (c) => Array.isArray(c.embedding) && c.embedding.length > 0,
+    )
+      ? unit.chunks.map((c) => c.embedding as number[])
       : null;
-    const queryEmbedding = pooled ?? (await generateTextEmbedding(queryText));
+    const queryEmbedding = chunkEmbeddings
+      ? undefined
+      : await generateTextEmbedding(queryText);
     return fetchCandidateClaims({
       workspaceId: data.workspaceId,
       sourceId: data.sourceId,
@@ -69,6 +72,7 @@ export function postgresRetriever(
       passages: unit.chunks.map((c) => c.text),
       bm25Query: bm25QueryTextFromChunks(unit.chunks.map((c) => c.text)),
       queryEmbedding,
+      queryEmbeddings: chunkEmbeddings ?? undefined,
       retrieval,
     });
   };
@@ -249,11 +253,10 @@ export async function runConsolidation(
         .filter((c) => c.sourceType === "inline_text")
         .map((c) => c.ingestionId),
     );
-    const previousSummary = history
-      .filter((h) => h.type === "inline_text" && !inlineIds.has(h.id))
-      .map((h) => h.summary)
-      .join("\n\n")
-      .slice(-1800);
+    const latestPriorInline = [...history]
+      .reverse()
+      .find((h) => h.type === "inline_text" && !inlineIds.has(h.id));
+    const previousSummary = (latestPriorInline?.summary ?? "").slice(0, 3500);
     const { units, analysis, filter, ingestions } = await prepareRun(
       {
         chunks: rawChunks,
@@ -288,14 +291,34 @@ export async function runConsolidation(
                   ),
                 );
             }
-            const parts = [...cached.values(), ...updates.values()];
-            const perItem = Math.max(1, Math.floor(6000 / parts.length));
+            const typeById = new Map(
+              history.map((h) => [h.id, h.type as string]),
+            );
+            for (const c of claimed) typeById.set(c.ingestionId, c.sourceType);
+            const merged = new Map<string, string>();
+            for (const [id, ctx] of cached) merged.set(id, ctx.summary);
+            for (const [id, ctx] of updates) merged.set(id, ctx.summary);
+            const fileSummaries: string[] = [];
+            let latestInlineSummary: string | null = null;
+            for (const [id, text] of merged) {
+              if (typeById.get(id) === "inline_text") {
+                latestInlineSummary = text;
+              } else {
+                fileSummaries.push(text);
+              }
+            }
+            const parts = [
+              ...(latestInlineSummary ? [latestInlineSummary] : []),
+              ...fileSummaries,
+            ];
+            const perItem = Math.max(
+              1,
+              Math.floor(6000 / Math.max(1, parts.length)),
+            );
             await tx
               .update(schema.sources)
               .set({
-                summary: parts
-                  .map((p) => p.summary.slice(0, perItem))
-                  .join("\n\n"),
+                summary: parts.map((p) => p.slice(0, perItem)).join("\n\n"),
               })
               .where(scope);
           });

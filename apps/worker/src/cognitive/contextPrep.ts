@@ -16,6 +16,36 @@ export interface ExtractionUnit {
   prevContext: DreamChunk | null;
 }
 
+const utf8Encoder = new TextEncoder();
+
+/**
+ * Lightweight tokenizer-free BPE estimate for chunk packing across English,
+ * numbers, code/JSON punctuation, and non-ASCII text (more accurate than
+ * `bytes / 3`, which overcounts English prose by ~33%).
+ */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let tokens = 0;
+  for (const match of text.matchAll(
+    /[A-Za-z]+|[0-9]+|[^\p{ASCII}]+|\n+|[^\sA-Za-z0-9\P{ASCII}]+/gu,
+  )) {
+    const tok = match[0];
+    const ch = tok.charCodeAt(0);
+    if (ch > 0x7f) {
+      tokens += Math.ceil(utf8Encoder.encode(tok).length / 1.8);
+    } else if (ch === 10) {
+      tokens += Math.ceil(tok.length / 2);
+    } else if (ch >= 48 && ch <= 57) {
+      tokens += Math.ceil(tok.length / 3);
+    } else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+      tokens += tok.length <= 7 ? 1 : Math.ceil(tok.length / 5);
+    } else {
+      tokens += Math.ceil(tok.length / 2);
+    }
+  }
+  return tokens;
+}
+
 export function buildExtractionUnits(
   input: {
     chunks: DreamChunk[];
@@ -28,7 +58,6 @@ export function buildExtractionUnits(
   const units: ExtractionUnit[] = [];
 
   // Approximate qualified text only, including chunk labels. Keep oversized spans intact.
-  const encoder = new TextEncoder();
   let tokens = 0;
   let current: DreamChunk[] = [];
   let prevContext: DreamChunk | null = null;
@@ -65,10 +94,7 @@ export function buildExtractionUnits(
       return;
     }
     const next = context.targetTokens
-      ? Math.ceil(
-          encoder.encode(`[chunk ${chunk.index}]\n${chunk.text}\n\n`).length /
-            3,
-        )
+      ? estimateTokens(`[chunk ${chunk.index}]\n${chunk.text}\n\n`)
       : 0;
     if (
       current.length &&
