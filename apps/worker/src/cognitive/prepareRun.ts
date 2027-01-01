@@ -8,6 +8,78 @@ import {
   summarizeIngestion,
 } from "./sourceAnalysis";
 
+export function joinSummaryParts(parts: string[]): string {
+  const perItem = Math.max(1, Math.floor(6000 / Math.max(1, parts.length)));
+  return parts.map((p) => p.slice(0, perItem)).join("\n\n");
+}
+
+/**
+ * Resolves the rolling inline baseline without dropping older pre-rolling summaries.
+ * Legacy sources stored every ingestion summary concatenated in `sources.summary`;
+ * rolling sources store only the latest inline summary plus independent file summaries.
+ */
+export function resolvePreviousInlineSummary(
+  history: { type: string; summary: string | null }[],
+  sourceSummary: string | null | undefined,
+): { previousSummary: string; isLegacy: boolean } {
+  const inlineSummaries = history
+    .filter((h) => h.type === "inline_text" && h.summary)
+    .map((h) => h.summary as string);
+  if (inlineSummaries.length === 0) {
+    return { previousSummary: "", isLegacy: false };
+  }
+  if (inlineSummaries.length === 1) {
+    return {
+      previousSummary: (inlineSummaries[0] ?? "").slice(0, 3500),
+      isLegacy: false,
+    };
+  }
+  const fileSummaries = history
+    .filter((h) => h.type !== "inline_text" && h.summary)
+    .map((h) => h.summary as string);
+  if (sourceSummary) {
+    // Prefer the inline summary currently reflected in `sources.summary` so a
+    // newer cumulative summary saved onto an older retried row is never lost.
+    for (let i = inlineSummaries.length - 1; i >= 0; i--) {
+      const candidate = inlineSummaries[i] as string;
+      if (sourceSummary === joinSummaryParts([candidate, ...fileSummaries])) {
+        return {
+          previousSummary: candidate.slice(0, 3500),
+          isLegacy: false,
+        };
+      }
+    }
+  }
+  const allSummaries = history
+    .filter((h) => h.summary)
+    .map((h) => h.summary as string);
+  const isLegacy =
+    Boolean(sourceSummary) && sourceSummary === joinSummaryParts(allSummaries);
+  if (!isLegacy) {
+    return {
+      previousSummary: (inlineSummaries.at(-1) ?? "").slice(0, 3500),
+      isLegacy: false,
+    };
+  }
+  const combined = inlineSummaries.join("\n\n");
+  if (combined.length <= 3500) {
+    return { previousSummary: combined, isLegacy: true };
+  }
+  const perItem = Math.max(
+    1,
+    Math.floor(
+      (3500 - 2 * (inlineSummaries.length - 1)) / inlineSummaries.length,
+    ),
+  );
+  return {
+    previousSummary: inlineSummaries
+      .map((s) => s.slice(0, perItem))
+      .join("\n\n")
+      .slice(0, 3500),
+    isLegacy: true,
+  };
+}
+
 export async function prepareRun(
   input: {
     chunks: DreamChunk[];
@@ -33,9 +105,11 @@ export async function prepareRun(
     group.push({ ...c });
     groups.set(id, group);
   }
-  let prior = input.previousSummary ?? "";
+  let prior = (input.previousSummary ?? "").slice(0, 3500);
+  const hasPriorBaseline = Boolean(prior);
   for (const [id, group] of groups) {
     if (!config.summary.enabled) break;
+    const inline = input.inlineIds?.has(id) ?? id === "input";
     const cached = input.cached?.get(id);
     const context =
       cached ??
@@ -44,14 +118,19 @@ export async function prepareRun(
         config.summary,
         analysis,
         deps.summarize,
+        inline && prior ? prior : undefined,
       ));
     if (context && !cached) analysis.summaries.set(id, context);
-    const inline = input.inlineIds?.has(id) ?? id === "input";
-    const summary = [inline ? prior : "", context?.summary]
-      .filter(Boolean)
-      .join("\n\n");
-    if (summary) for (const c of group) c.context = { ...context, summary };
-    if (inline) prior = summary.slice(-1800);
+    if (inline) {
+      const summary = context?.summary ?? prior;
+      if (summary)
+        for (const c of group)
+          c.context = { ...context, summary, inline: true };
+      if (context?.summary && (!cached || !hasPriorBaseline))
+        prior = context.summary.slice(0, 3500);
+    } else if (context?.summary) {
+      for (const c of group) c.context = { ...context };
+    }
   }
   if (analysis.summaries.size) await input.save?.(analysis.summaries);
   analysis.preparationMs = Math.round(performance.now() - started);

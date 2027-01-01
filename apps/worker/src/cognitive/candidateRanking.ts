@@ -1,3 +1,27 @@
+/**
+ * Merges per-chunk cosine hit lists by each claim's closest (minimum) distance
+ * so a strong match on any single chunk survives multi-topic units.
+ */
+export function mergePerChunkVectorHits(
+  hitLists: readonly (readonly { id: string; distance: number }[])[],
+  limit: number,
+): string[] {
+  if (limit <= 0) return [];
+  const best = new Map<string, number>();
+  for (const list of hitLists) {
+    for (const hit of list) {
+      const prev = best.get(hit.id);
+      if (prev === undefined || hit.distance < prev) {
+        best.set(hit.id, hit.distance);
+      }
+    }
+  }
+  return [...best.entries()]
+    .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([id]) => id);
+}
+
 /** Rerank a bounded BM25 shortlist by the strongest line overlap. Never scan the workspace. */
 export function balanceCandidates(
   base: string[],

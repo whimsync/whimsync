@@ -252,7 +252,7 @@ describe("Consolidation run (`runConsolidation`)", () => {
       });
       for (const [after, expected] of [
         ["Ledger", "Ledger"],
-        ["Ledger project", "Ledger\n\nLedger project"],
+        ["Ledger project", "Ledger project"],
         ["Stale", null],
       ] as const) {
         const { ingestionId } = await seedPendingChunks(local, [NOISE]);

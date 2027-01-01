@@ -43,6 +43,43 @@ interface Reply {
   output?: { type: string; content?: { type: string; text?: string }[] }[];
 }
 
+const GEMINI_LEVEL_ONLY_MODEL = /(?:^|\/)gemini-(?:[3-9]|helium|neon)\b/i;
+
+const GEMINI_THINKING_LEVEL: Record<
+  Exclude<NonNullable<InferenceOptions["reasoning"]>, "default">,
+  ThinkingLevel
+> = {
+  minimal: ThinkingLevel.MINIMAL,
+  low: ThinkingLevel.LOW,
+  medium: ThinkingLevel.MEDIUM,
+  high: ThinkingLevel.HIGH,
+};
+
+function geminiThinkingConfig(
+  model: string,
+  effort:
+    | Exclude<NonNullable<InferenceOptions["reasoning"]>, "default">
+    | undefined,
+  thinkingBudget: number | undefined,
+) {
+  if (thinkingBudget !== undefined) {
+    if (effort) {
+      throw Error(
+        "Cannot set both reasoning (thinkingLevel) and thinkingBudget for Gemini",
+      );
+    }
+    if (GEMINI_LEVEL_ONLY_MODEL.test(model)) {
+      throw Error(
+        `${model} does not support thinkingBudget; use reasoning ("minimal" | "low" | "medium" | "high") instead`,
+      );
+    }
+    return { thinkingConfig: { thinkingBudget } };
+  }
+  return effort
+    ? { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL[effort] } }
+    : {};
+}
+
 export async function structuredInference(
   req: RequestOptions,
   transport: (url: string, options: RequestInit) => Promise<Response> = fetch,
@@ -51,6 +88,7 @@ export async function structuredInference(
     model,
     provider = "gemini",
     reasoning = "default",
+    thinkingBudget,
     maxOutputTokens,
   } = req;
   const effort = reasoning === "default" ? undefined : reasoning;
@@ -67,17 +105,7 @@ export async function structuredInference(
         temperature: req.temperature ?? 0,
         ...(req.timeoutMs ? { httpOptions: { timeout: req.timeoutMs } } : {}),
         ...(maxOutputTokens ? { maxOutputTokens } : {}),
-        ...(effort
-          ? {
-              thinkingConfig: {
-                thinkingLevel: {
-                  low: ThinkingLevel.LOW,
-                  medium: ThinkingLevel.MEDIUM,
-                  high: ThinkingLevel.HIGH,
-                }[effort],
-              },
-            }
-          : {}),
+        ...geminiThinkingConfig(model, effort, thinkingBudget),
       },
     });
     const meta = res.usageMetadata;
@@ -98,6 +126,8 @@ export async function structuredInference(
   if (!key) throw Error(`Missing API key for ${provider}`);
   if (claude && !maxOutputTokens)
     throw Error("Anthropic requires a positive max_tokens setting");
+  if (claude && effort === "minimal")
+    throw Error('Anthropic does not support reasoning="minimal"');
   const schema = portableSchema(req.schema);
   const headers: Record<string, string> = {
     "content-type": "application/json",

@@ -7,7 +7,11 @@ import {
   ProposedMutationSchema,
   resolveDreamingConfig,
 } from "@whimsync/core";
-import { resolveEvidence, runDreamPipeline } from "../cognitive/consolidator";
+import {
+  groundedResult,
+  resolveEvidence,
+  runDreamPipeline,
+} from "../cognitive/consolidator";
 import {
   buildExtractionUnits,
   unitRawText,
@@ -828,5 +832,174 @@ describe("pipeline", () => {
     expect(seen[0]).toMatchObject({
       prevContext: chunks[1]?.text,
     });
+  });
+
+  test("clears occurredAt when it echoes processing_time for historical content", () => {
+    const now = new Date("2027-01-01T08:00:00.000Z");
+    const histChunks: DreamChunk[] = [
+      {
+        id: "h0",
+        index: 0,
+        text: "Session date: February 15, 2024. Craig completed 8 conditional probability problems.",
+        context: { summary: "Math practice session from February 2024." },
+      },
+    ];
+    const baseClaim = {
+      kind: "fact" as const,
+      confidence: 0.9,
+      categories: [],
+      forgetAfter: null,
+      evidence: [
+        { chunkIndex: 0, excerpt: "completed 8 conditional probability" },
+      ],
+    };
+    const grounded = groundedResult(
+      {
+        claims: [
+          {
+            ...baseClaim,
+            tempId: "leaked",
+            content: "Craig completed 8 conditional probability problems.",
+            occurredAt: "2027-01-01T00:00:00.000Z",
+          },
+          {
+            ...baseClaim,
+            tempId: "dated",
+            content:
+              "On February 15, 2024, Craig completed 8 conditional probability problems.",
+            occurredAt: "2024-02-15T00:00:00.000Z",
+          },
+        ],
+        memoryRelationships: [],
+        entityRelationships: [],
+        mutations: [],
+      },
+      histChunks,
+      now,
+    );
+    expect(grounded.result.claims.map((c) => c.occurredAt)).toEqual([
+      null,
+      "2024-02-15T00:00:00.000Z",
+    ]);
+
+    const currentChunks: DreamChunk[] = [
+      {
+        id: "c0",
+        index: 0,
+        text: "Session date: January 1, 2027. Craig finished the quiz.",
+      },
+    ];
+    const kept = groundedResult(
+      {
+        claims: [
+          {
+            ...baseClaim,
+            tempId: "real_today",
+            content: "Craig finished the quiz on January 1, 2027.",
+            occurredAt: "2027-01-01T00:00:00.000Z",
+            evidence: [{ chunkIndex: 0, excerpt: "finished the quiz" }],
+          },
+        ],
+        memoryRelationships: [],
+        entityRelationships: [],
+        mutations: [],
+      },
+      currentChunks,
+      now,
+    );
+    expect(kept.result.claims[0]?.occurredAt).toBe("2027-01-01T00:00:00.000Z");
+
+    const fromPrev = groundedResult(
+      {
+        claims: [
+          {
+            ...baseClaim,
+            tempId: "prev_date",
+            content: "Craig finished the quiz on January 1, 2027.",
+            occurredAt: "2027-01-01T00:00:00.000Z",
+            evidence: [{ chunkIndex: 0, excerpt: "finished the quiz" }],
+          },
+        ],
+        memoryRelationships: [],
+        entityRelationships: [],
+        mutations: [],
+      },
+      [{ id: "c0", index: 0, text: "Craig finished the quiz." }],
+      now,
+      "Session date: January 1, 2027.",
+    );
+    expect(fromPrev.result.claims[0]?.occurredAt).toBe(
+      "2027-01-01T00:00:00.000Z",
+    );
+  });
+
+  test("splits ellipsis-joined excerpts into separate verbatim spans", () => {
+    const sampleChunks: DreamChunk[] = [
+      {
+        id: "c0",
+        index: 0,
+        text: "Max is my mother's cat, I took him when my mother passed away. I took Luna from the shelter. Max is already old, he is 8 years old.",
+      },
+    ];
+    const resolved = resolveEvidence(
+      [
+        {
+          tempId: "t1",
+          content: "Deborah owns Max (8) and Luna.",
+          kind: "fact",
+          confidence: 0.9,
+          categories: [],
+          occurredAt: null,
+          forgetAfter: null,
+          evidence: [
+            {
+              chunkIndex: 0,
+              excerpt:
+                "Max is my mother's cat... I took Luna from the shelter... Max is already old, he is 8 years old.",
+            },
+          ],
+        },
+      ],
+      sampleChunks,
+    );
+    expect(resolved).toHaveLength(3);
+    expect(
+      resolved.every((r) => r.chunkId === "c0" && r.startOffset !== null),
+    ).toBe(true);
+    expect(resolved.map((r) => r.excerpt)).toEqual([
+      "Max is my mother's cat",
+      "I took Luna from the shelter",
+      "Max is already old, he is 8 years old.",
+    ]);
+
+    const partialChunks: DreamChunk[] = [
+      { id: "c0", index: 0, text: "Alice discussed the certification." },
+    ];
+    for (const excerpt of [
+      "Alice discussed the certification ... Alice passed the final examination",
+      "Alice discussed the certification ... and passed",
+    ]) {
+      const rejected = groundedResult(
+        {
+          claims: [
+            {
+              tempId: "t2",
+              content: "Alice passed the certification.",
+              kind: "fact",
+              confidence: 0.9,
+              categories: [],
+              occurredAt: null,
+              forgetAfter: null,
+              evidence: [{ chunkIndex: 0, excerpt }],
+            },
+          ],
+          memoryRelationships: [],
+          entityRelationships: [],
+          mutations: [],
+        },
+        partialChunks,
+      );
+      expect(rejected.result.claims).toHaveLength(0);
+    }
   });
 });

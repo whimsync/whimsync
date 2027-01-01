@@ -95,6 +95,82 @@ export function ingestionStats(ingestionId: string, contentType?: string) {
 }
 export type IngestionStats = ReturnType<typeof ingestionStats>;
 
+const ELLIPSIS_RE = /\s*(?:\.\.\.|…)\s*/;
+const MIN_ELLIPSIS_SEGMENT_CHARS = 12;
+const MAX_ELLIPSIS_SEGMENTS = 6;
+
+function resolveExcerpt(
+  match: ReturnType<typeof evidenceMatcher>,
+  chunks: DreamChunk[],
+  claimTempId: string,
+  ev: { chunkIndex: number; excerpt: string },
+) {
+  const direct = match(ev.chunkIndex, ev.excerpt);
+  if (direct || !ELLIPSIS_RE.test(ev.excerpt)) {
+    const chunk = direct?.chunk;
+    const start = direct ? (direct.chunk.offset ?? 0) + direct.start : null;
+    return [
+      {
+        resolved: {
+          claimTempId,
+          excerpt: direct
+            ? direct.chunk.text.slice(direct.start, direct.end)
+            : ev.excerpt,
+          chunkId: chunk?.chunkId ?? chunk?.id ?? null,
+          startOffset: start,
+          endOffset: direct ? (direct.chunk.offset ?? 0) + direct.end : null,
+        } satisfies ResolvedEvidence,
+        chunk: chunk ?? chunks.find((c) => c.index === ev.chunkIndex),
+        method: direct?.method ?? ("unresolved" as const),
+      },
+    ];
+  }
+  // Models sometimes shorten multi-sentence verbatim quotes with `...`.
+  // Recover only when every non-empty segment meets the minimum length and matches uniquely.
+  const parts = ev.excerpt
+    .split(ELLIPSIS_RE)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (
+    parts.length >= 2 &&
+    parts.length <= MAX_ELLIPSIS_SEGMENTS &&
+    parts.every((p) => p.length >= MIN_ELLIPSIS_SEGMENT_CHARS)
+  ) {
+    const recovered = parts.flatMap((part) => {
+      const hit = match(ev.chunkIndex, part);
+      if (!hit) return [];
+      const start = (hit.chunk.offset ?? 0) + hit.start;
+      return [
+        {
+          resolved: {
+            claimTempId,
+            excerpt: hit.chunk.text.slice(hit.start, hit.end),
+            chunkId: hit.chunk.chunkId ?? hit.chunk.id,
+            startOffset: start,
+            endOffset: (hit.chunk.offset ?? 0) + hit.end,
+          } satisfies ResolvedEvidence,
+          chunk: hit.chunk,
+          method: hit.method,
+        },
+      ];
+    });
+    if (recovered.length === parts.length) return recovered;
+  }
+  return [
+    {
+      resolved: {
+        claimTempId,
+        excerpt: ev.excerpt,
+        chunkId: null,
+        startOffset: null,
+        endOffset: null,
+      } satisfies ResolvedEvidence,
+      chunk: chunks.find((c) => c.index === ev.chunkIndex),
+      method: "unresolved" as const,
+    },
+  ];
+}
+
 function resolveClaims(
   claims: CognitiveExtractionResult["claims"],
   chunks: DreamChunk[],
@@ -102,23 +178,9 @@ function resolveClaims(
   const match = evidenceMatcher(chunks);
   return claims.map((claim) => ({
     claim,
-    citations: claim.evidence.map((ev) => {
-      const hit = match(ev.chunkIndex, ev.excerpt);
-      const chunk = hit?.chunk;
-      const start = hit ? (hit.chunk.offset ?? 0) + hit.start : null;
-      const resolved: ResolvedEvidence = {
-        claimTempId: claim.tempId,
-        excerpt: hit ? hit.chunk.text.slice(hit.start, hit.end) : ev.excerpt,
-        chunkId: chunk?.chunkId ?? chunk?.id ?? null,
-        startOffset: start,
-        endOffset: hit ? (hit.chunk.offset ?? 0) + hit.end : null,
-      };
-      return {
-        resolved,
-        chunk: chunk ?? chunks.find((c) => c.index === ev.chunkIndex),
-        method: hit?.method ?? ("unresolved" as const),
-      };
-    }),
+    citations: claim.evidence.flatMap((ev) =>
+      resolveExcerpt(match, chunks, claim.tempId, ev),
+    ),
   }));
 }
 
@@ -131,14 +193,37 @@ export function resolveEvidence(
   );
 }
 
+/**
+ * Clears `occurredAt` when the model echoes `processing_time`'s calendar date
+ * for content whose text, summary, and read-only previous context never mention that year.
+ */
+function sanitizeOccurredAt(
+  occurredAt: string | null,
+  now: Date | undefined,
+  dateSourceText: string,
+): string | null {
+  if (!occurredAt || !now) return occurredAt;
+  const isoDay = now.toISOString().slice(0, 10);
+  const year = isoDay.slice(0, 4);
+  if (occurredAt.slice(0, 10) !== isoDay) return occurredAt;
+  if (dateSourceText.includes(year)) return occurredAt;
+  return null;
+}
+
 export function groundedResult(
   result: CognitiveExtractionResult,
   chunks: DreamChunk[],
+  now?: Date,
+  prevContext?: string | null,
 ) {
   const seen = new Set<string>();
   const ids = new Set<string>();
   const all = new Set(result.claims.map((c) => c.tempId));
   if (all.size !== result.claims.length) throw Error("Duplicate claim tempId");
+  const dateSourceText = [
+    ...chunks.map((c) => `${c.text}\n${c.context?.summary ?? ""}`),
+    prevContext ?? "",
+  ].join("\n");
   const stats = new Map<string, IngestionStats>();
   const single =
     new Set(chunks.map((c) => c.ingestionId)).size === 1
@@ -178,6 +263,7 @@ export function groundedResult(
     row.acceptedClaims++;
     claims.push({
       ...claim,
+      occurredAt: sanitizeOccurredAt(claim.occurredAt, now, dateSourceText),
       evidence: valid.map((e) => ({
         chunkIndex: e.chunk?.index ?? 0,
         excerpt: e.resolved.excerpt,
@@ -221,9 +307,11 @@ export async function consolidateUnit(
     candidates =
       config.retrieval.topK === 0 ? [] : await deps.retrieve(unit, queryText);
     const extract = deps.extract ?? executeStructuredExtraction;
+    const now = deps.now ?? new Date();
     const result = await extract(episodeText, candidates, {
       provider: config.consolidation.provider,
       reasoning: config.consolidation.reasoning,
+      thinkingBudget: config.consolidation.thinkingBudget,
       model: config.consolidation.model,
       temperature: config.consolidation.temperature,
       maxOutputTokens: config.consolidation.maxOutputTokens,
@@ -231,12 +319,17 @@ export async function consolidateUnit(
         c.context ? [{ index: c.index, ...c.context }] : [],
       ),
       prevContext: unit.prevContext?.text ?? null,
-      now: deps.now ?? new Date(),
+      now,
       onUsage: (u) => {
         usage = u;
       },
     });
-    const grounded = groundedResult(result, unit.chunks);
+    const grounded = groundedResult(
+      result,
+      unit.chunks,
+      now,
+      unit.prevContext?.text,
+    );
     return {
       unit,
       candidates,

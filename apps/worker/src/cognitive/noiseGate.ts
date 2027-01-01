@@ -111,6 +111,15 @@ export function buildJevBatchPayload(batch: DreamChunk[]): {
 } {
   const hints: Record<string, string> = {};
   const summaries = new Map<string, string>();
+  let latestInline: { index: number; summary: string } | null = null;
+  for (const { index, context } of batch) {
+    if (context?.inline && context.summary) {
+      if (!latestInline || index >= latestInline.index) {
+        latestInline = { index, summary: context.summary };
+      }
+    }
+  }
+  if (latestInline) hints.summary_inline = latestInline.summary;
   const rules = batch.map(({ context }) => {
     const parts = ["`rubrics.question`"];
     if (context?.contentType) {
@@ -119,10 +128,15 @@ export function buildJevBatchPayload(batch: DreamChunk[]): {
       parts.push(`Apply \`${key}\` when relevant.`);
     }
     if (context?.summary) {
-      const key = summaries.get(context.summary) ?? `summary${summaries.size}`;
-      summaries.set(context.summary, key);
-      hints[key] = context.summary;
-      parts.push(`Read-only source context: \`${key}\`.`);
+      if (context.inline && latestInline) {
+        parts.push("Read-only source context: `summary_inline`.");
+      } else {
+        const key =
+          summaries.get(context.summary) ?? `summary${summaries.size}`;
+        summaries.set(context.summary, key);
+        hints[key] = context.summary;
+        parts.push(`Read-only source context: \`${key}\`.`);
+      }
     }
     return parts.join(" ");
   });

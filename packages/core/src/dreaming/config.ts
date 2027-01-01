@@ -21,20 +21,56 @@ export type DreamingMode = (typeof DREAMING_MODES)[number];
 
 const inference = {
   provider: z.enum(["gemini", "openai", "anthropic"]),
-  reasoning: z.enum(["default", "low", "medium", "high"]),
+  reasoning: z.enum(["default", "minimal", "low", "medium", "high"]),
+  /** Legacy Gemini 2.5 token budget; mutually exclusive with explicit `reasoning`. */
+  thinkingBudget: z.number().int().min(0).optional(),
 };
 export type InferenceOptions = Pick<
   DreamingConfig["summary"],
-  "provider" | "reasoning"
+  "provider" | "reasoning" | "thinkingBudget"
 >;
 
+function validateInference(
+  c: {
+    provider: "gemini" | "openai" | "anthropic";
+    reasoning: "default" | "minimal" | "low" | "medium" | "high";
+    thinkingBudget?: number;
+  },
+  ctx: z.RefinementCtx,
+) {
+  if (c.thinkingBudget !== undefined && c.provider !== "gemini") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["thinkingBudget"],
+      message: "thinkingBudget is only supported for Gemini 2.5 models",
+    });
+  }
+  if (c.thinkingBudget !== undefined && c.reasoning !== "default") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["thinkingBudget"],
+      message:
+        "thinkingBudget cannot be combined with an explicit reasoning level",
+    });
+  }
+  if (c.provider === "anthropic" && c.reasoning === "minimal") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["reasoning"],
+      message: 'Anthropic does not support reasoning="minimal"',
+    });
+  }
+}
+
 export const DreamingConfigSchema = z.object({
-  summary: z.object({
-    ...inference,
-    enabled: z.boolean(),
-    model: z.string().min(1),
-    timeoutMs: z.number().int().min(100),
-  }),
+  summary: z
+    .object({
+      ...inference,
+      enabled: z.boolean(),
+      model: z.string().min(1),
+      timeoutMs: z.number().int().min(100),
+    })
+    .superRefine(validateInference),
   filter: z.object({
     /** Chunks scoring below this are marked `filtered`. */
     threshold: z.number().min(0).max(1),
@@ -75,8 +111,10 @@ export const DreamingConfigSchema = z.object({
       model: z.string().min(1),
       promptVariant: z.enum(PROMPT_VARIANTS),
       temperature: z.number().min(0).max(2),
+      // On Gemini 3.x, lowering maxOutputTokens starves JSON to ~4% of the cap; use reasoning instead.
       maxOutputTokens: z.union([z.literal(0), z.number().int().min(256)]),
     })
+    .superRefine(validateInference)
     .refine((c) => c.provider !== "anthropic" || c.maxOutputTokens > 0, {
       message: "Anthropic requires a positive maxOutputTokens",
     }),
@@ -186,6 +224,7 @@ export function dreamingOverridesFromEnv(
       reasoning: (env.DREAM_SUMMARY_REASONING || undefined) as
         | InferenceOptions["reasoning"]
         | undefined,
+      thinkingBudget: num(env.DREAM_SUMMARY_THINKING_BUDGET),
       model: env.DREAM_SUMMARY_MODEL || undefined,
       timeoutMs: num(env.DREAM_SUMMARY_TIMEOUT_MS),
     },
@@ -222,6 +261,7 @@ export function dreamingOverridesFromEnv(
       reasoning: (env.DREAM_CONSOLIDATION_REASONING || undefined) as
         | InferenceOptions["reasoning"]
         | undefined,
+      thinkingBudget: num(env.DREAM_CONSOLIDATION_THINKING_BUDGET),
       model: env.DREAM_CONSOLIDATION_MODEL || env.LLM_MODEL || undefined,
       temperature: num(env.DREAM_CONSOLIDATION_TEMPERATURE),
       maxOutputTokens: num(env.DREAM_CONSOLIDATION_MAX_OUTPUT_TOKENS),

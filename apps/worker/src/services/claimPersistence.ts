@@ -17,12 +17,15 @@ import {
 } from "@whimsync/db";
 import {
   bm25CandidateIds,
+  claimVectorHits,
   reciprocalRankFusion,
   retrievableClaims,
   retrievalSignals,
-  vectorCandidateIds,
 } from "@whimsync/retrieval";
-import { balanceCandidates } from "../cognitive/candidateRanking";
+import {
+  balanceCandidates,
+  mergePerChunkVectorHits,
+} from "../cognitive/candidateRanking";
 import { generateTextEmbeddingsBatch } from "./embeddingService";
 
 /** Parses an LLM-provided ISO date; anything unparseable becomes null. */
@@ -59,10 +62,22 @@ export async function recentSourceCandidateIds(params: {
   return rows.map((r) => r.id);
 }
 
+const MAX_PER_CHUNK_VECTOR_QUERIES = 16;
+
+function sampleVectors(vectors: number[][]): number[][] {
+  if (vectors.length <= MAX_PER_CHUNK_VECTOR_QUERIES) return vectors;
+  const step = (vectors.length - 1) / (MAX_PER_CHUNK_VECTOR_QUERIES - 1);
+  return Array.from(
+    { length: MAX_PER_CHUNK_VECTOR_QUERIES },
+    (_, i) => vectors[Math.round(i * step)] as number[],
+  );
+}
+
 /**
- * Candidate prior claims for one consolidation unit: vector (HNSW) and BM25
- * (ParadeDB) fused by reciprocal rank, plus (`hybrid_recent`) the source's
- * latest claims pinned when missing.
+ * Candidate prior claims for one consolidation unit: vector (HNSW, pooled across
+ * per-chunk embeddings by minimum cosine distance so multi-topic units do not
+ * blur) and BM25 (ParadeDB) fused by reciprocal rank, plus (`hybrid_recent`)
+ * the source's latest claims pinned when missing.
  */
 export async function fetchCandidateClaims(params: {
   workspaceId: string;
@@ -71,14 +86,21 @@ export async function fetchCandidateClaims(params: {
   passages?: string[];
   /** Pre-balanced BM25 term string (e.g. round-robin across chunks). */
   bm25Query?: string;
-  /** Query embedding for vector similarity search. */
+  /** Single query embedding for vector similarity search (fallback). */
   queryEmbedding?: number[];
+  /** Per-chunk Stage 3 embeddings queried individually and merged by min distance. */
+  queryEmbeddings?: number[][];
   retrieval: DreamingConfig["retrieval"];
 }): Promise<CandidateClaim[]> {
   const { retrieval } = params;
   if (retrieval.topK === 0) return [];
   const signals = retrievalSignals(retrieval.strategy);
-  if (signals.vector && !params.queryEmbedding) {
+  const vectors = params.queryEmbeddings?.length
+    ? sampleVectors(params.queryEmbeddings)
+    : params.queryEmbedding
+      ? [params.queryEmbedding]
+      : [];
+  if (signals.vector && vectors.length === 0) {
     throw new Error(
       `Retrieval strategy '${retrieval.strategy}' needs a query embedding.`,
     );
@@ -88,13 +110,17 @@ export async function fetchCandidateClaims(params: {
   const history = policy === "history" || policy === "history_metadata";
   const lexical = signals.bm25 && !!policy && policy !== "standard";
   const [vectorIds, bm25Ids, recentIds] = await Promise.all([
-    signals.vector && params.queryEmbedding
-      ? vectorCandidateIds({
-          workspaceId: params.workspaceId,
-          queryEmbedding: params.queryEmbedding,
-          allowPastDue: history,
-          limit: retrieval.topK,
-        })
+    signals.vector
+      ? Promise.all(
+          vectors.map((queryEmbedding) =>
+            claimVectorHits({
+              workspaceId: params.workspaceId,
+              queryEmbedding,
+              allowPastDue: history,
+              limit: retrieval.topK,
+            }),
+          ),
+        ).then((hitLists) => mergePerChunkVectorHits(hitLists, retrieval.topK))
       : [],
     signals.bm25
       ? bm25CandidateIds({
