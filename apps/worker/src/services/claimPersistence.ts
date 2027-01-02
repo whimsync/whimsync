@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type {
   CandidateClaim,
+  CandidateRelation,
   CognitiveExtractionResult,
   DreamingConfig,
   ExtractedClaimWithEmbedding,
@@ -13,18 +14,21 @@ import {
   eq,
   inArray,
   isNotNull,
+  isNull,
   schema,
+  sql,
 } from "@whimsync/db";
 import {
   bm25CandidateIds,
+  bm25QueryText,
   claimVectorHits,
-  reciprocalRankFusion,
   retrievableClaims,
   retrievalSignals,
 } from "@whimsync/retrieval";
 import {
-  balanceCandidates,
-  mergePerChunkVectorHits,
+  mergePerChunkBm25Ranks,
+  mergePerChunkVectorDistances,
+  rankHybridCandidates,
 } from "../cognitive/candidateRanking";
 import { generateTextEmbeddingsBatch } from "./embeddingService";
 
@@ -39,52 +43,164 @@ const candidateColumns = {
   id: schema.memoryClaims.id,
   content: schema.memoryClaims.content,
   kind: schema.memoryClaims.kind,
+  occurredAt: schema.memoryClaims.occurredAt,
   recordedAt: schema.memoryClaims.recordedAt,
+  forgetAfter: schema.memoryClaims.forgetAfter,
 };
 
-/** The source's most recent active claims (same-thread earlier decisions). */
-export async function recentSourceCandidateIds(params: {
+const MAX_PER_CHUNK_QUERIES = 16;
+const MAX_RELATIONS_PER_CANDIDATE = 3;
+const RELATION_PRIORITY: Record<CandidateRelation["relation"], number> = {
+  UPDATES: 0,
+  CONTRADICTS: 1,
+  EXTENDS: 2,
+  DERIVES: 3,
+};
+
+/** The workspace's most recent active, non-expired claims (bridges cross-session updates). */
+export async function recentWorkspaceCandidateIds(params: {
   workspaceId: string;
-  sourceId: string;
   limit: number;
 }): Promise<string[]> {
   const rows = await db
     .select({ id: schema.memoryClaims.id })
     .from(schema.memoryClaims)
-    .where(
-      and(
-        retrievableClaims(params.workspaceId),
-        eq(schema.memoryClaims.sourceId, params.sourceId),
-      ),
-    )
-    .orderBy(desc(schema.memoryClaims.recordedAt))
+    .where(retrievableClaims(params.workspaceId))
+    .orderBy(desc(schema.memoryClaims.recordedAt), schema.memoryClaims.id)
     .limit(params.limit);
   return rows.map((r) => r.id);
 }
 
-const MAX_PER_CHUNK_VECTOR_QUERIES = 16;
-
-function sampleVectors(vectors: number[][]): number[][] {
-  if (vectors.length <= MAX_PER_CHUNK_VECTOR_QUERIES) return vectors;
-  const step = (vectors.length - 1) / (MAX_PER_CHUNK_VECTOR_QUERIES - 1);
+function sampleItems<T>(items: T[]): T[] {
+  if (items.length <= MAX_PER_CHUNK_QUERIES) return items;
+  const step = (items.length - 1) / (MAX_PER_CHUNK_QUERIES - 1);
   return Array.from(
-    { length: MAX_PER_CHUNK_VECTOR_QUERIES },
-    (_, i) => vectors[Math.round(i * step)] as number[],
+    { length: MAX_PER_CHUNK_QUERIES },
+    (_, i) => items[Math.round(i * step)] as T,
   );
 }
 
+async function attachCandidateRelations(
+  workspaceId: string,
+  ids: string[],
+  byId: Map<string, CandidateClaim>,
+): Promise<void> {
+  if (ids.length === 0) return;
+  const idSet = new Set(ids);
+  const m = schema.memoryRelationships;
+  const c = schema.memoryClaims;
+  const fields = {
+    id: c.id,
+    content: c.content,
+    occurredAt: c.occurredAt,
+    status: c.status,
+    relation: m.relation,
+  };
+  const [outgoing, incoming] = await Promise.all([
+    db
+      .select({ ...fields, anchor: m.sourceClaimId })
+      .from(m)
+      .innerJoin(c, eq(c.id, m.targetClaimId))
+      .where(
+        and(
+          eq(m.workspaceId, workspaceId),
+          eq(c.workspaceId, workspaceId),
+          isNull(m.invalidAt),
+          isNull(m.txExpiredAt),
+          inArray(m.sourceClaimId, ids),
+          // Allow superseded priors only on outgoing UPDATES history edges;
+          // never expose retracted or pending_review claims.
+          sql`(${c.status} IN ('active', 'expired') OR (${m.relation} = 'UPDATES' AND ${c.status} = 'superseded'))`,
+        ),
+      ),
+    db
+      .select({ ...fields, anchor: m.targetClaimId })
+      .from(m)
+      .innerJoin(c, eq(c.id, m.sourceClaimId))
+      .where(
+        and(
+          eq(m.workspaceId, workspaceId),
+          eq(c.workspaceId, workspaceId),
+          isNull(m.invalidAt),
+          isNull(m.txExpiredAt),
+          inArray(m.targetClaimId, ids),
+          inArray(c.status, ["active", "expired"]),
+        ),
+      ),
+  ]);
+
+  const byAnchor = new Map<string, CandidateRelation[]>();
+  const add = (
+    anchor: string,
+    row: {
+      id: string;
+      content: string;
+      occurredAt: Date | null;
+      status: string;
+      relation: CandidateRelation["relation"];
+    },
+    direction: "incoming" | "outgoing",
+  ) => {
+    if (row.id === anchor) return;
+    const list = byAnchor.get(anchor) ?? [];
+    if (list.some((r) => r.id === row.id && r.relation === row.relation))
+      return;
+    // Never send a claim's full text twice: emit only a pointer when the peer
+    // is already included as a top-level candidate in this prompt.
+    const status: CandidateRelation["status"] =
+      row.status === "superseded"
+        ? "superseded"
+        : row.status === "expired"
+          ? "expired"
+          : "active";
+    list.push(
+      idSet.has(row.id)
+        ? { id: row.id, relation: row.relation, direction, status }
+        : {
+            id: row.id,
+            relation: row.relation,
+            direction,
+            status,
+            ...(row.occurredAt ? { occurredAt: row.occurredAt } : {}),
+            content:
+              row.content.length > 240
+                ? `${row.content.slice(0, 237)}...`
+                : row.content,
+          },
+    );
+    byAnchor.set(anchor, list);
+  };
+  for (const r of outgoing) add(r.anchor, r, "outgoing");
+  for (const r of incoming) add(r.anchor, r, "incoming");
+
+  for (const [anchor, list] of byAnchor) {
+    const candidate = byId.get(anchor);
+    if (!candidate || list.length === 0) continue;
+    list.sort(
+      (a, b) =>
+        RELATION_PRIORITY[a.relation] - RELATION_PRIORITY[b.relation] ||
+        a.id.localeCompare(b.id),
+    );
+    candidate.relations = list.slice(0, MAX_RELATIONS_PER_CANDIDATE);
+  }
+}
+
 /**
- * Candidate prior claims for one consolidation unit: vector (HNSW, pooled across
- * per-chunk embeddings by minimum cosine distance so multi-topic units do not
- * blur) and BM25 (ParadeDB) fused by reciprocal rank, plus (`hybrid_recent`)
- * the source's latest claims pinned when missing.
+ * Candidate prior claims for one consolidation unit:
+ * - Active, non-expired claims only (future `forgetAfter` included; past-due excluded).
+ * - Per-chunk vector HNSW (min cosine distance) and per-chunk BM25 (best rank),
+ *   combined with end retrieval's `similarity + bounded BM25 bonus` scoring so
+ *   weak lexical matches never displace strong semantic candidates.
+ * - Workspace-level recent active claims appended after `topK`.
+ * - Hydrates `occurredAt`, optional `forgetAfter`, and deduped `relations`
+ *   (no `priorEvidence` hydration).
  */
 export async function fetchCandidateClaims(params: {
   workspaceId: string;
   sourceId: string;
   queryText: string;
   passages?: string[];
-  /** Pre-balanced BM25 term string (e.g. round-robin across chunks). */
+  /** Optional pre-built BM25 query (used only when `passages` is empty). */
   bm25Query?: string;
   /** Single query embedding for vector similarity search (fallback). */
   queryEmbedding?: number[];
@@ -96,7 +212,7 @@ export async function fetchCandidateClaims(params: {
   if (retrieval.topK === 0) return [];
   const signals = retrievalSignals(retrieval.strategy);
   const vectors = params.queryEmbeddings?.length
-    ? sampleVectors(params.queryEmbeddings)
+    ? sampleItems(params.queryEmbeddings)
     : params.queryEmbedding
       ? [params.queryEmbedding]
       : [];
@@ -105,103 +221,108 @@ export async function fetchCandidateClaims(params: {
       `Retrieval strategy '${retrieval.strategy}' needs a query embedding.`,
     );
   }
+  const chunkQueries = params.passages?.length
+    ? sampleItems(params.passages)
+        .map((p) => bm25QueryText(p))
+        .filter(Boolean)
+    : [params.bm25Query ?? bm25QueryText(params.queryText)].filter(Boolean);
 
-  const policy = retrieval.candidatePolicy;
-  const history = policy === "history" || policy === "history_metadata";
-  const lexical = signals.bm25 && !!policy && policy !== "standard";
-  const [vectorIds, bm25Ids, recentIds] = await Promise.all([
+  const [vectorDistances, bm25Ranks, recentIds] = await Promise.all([
     signals.vector
       ? Promise.all(
           vectors.map((queryEmbedding) =>
             claimVectorHits({
               workspaceId: params.workspaceId,
               queryEmbedding,
-              allowPastDue: history,
               limit: retrieval.topK,
             }),
           ),
-        ).then((hitLists) => mergePerChunkVectorHits(hitLists, retrieval.topK))
-      : [],
-    signals.bm25
-      ? bm25CandidateIds({
-          workspaceId: params.workspaceId,
-          queryText: params.queryText,
-          bm25Query: params.bm25Query,
-          limit: lexical ? retrieval.topK * 2 : retrieval.topK,
-          filters: history ? { includeExpired: true } : undefined,
-        })
-      : [],
+        ).then((hitLists) => mergePerChunkVectorDistances(hitLists))
+      : Promise.resolve(new Map<string, number>()),
+    signals.bm25 && chunkQueries.length > 0
+      ? Promise.all(
+          chunkQueries.map((bm25Query) =>
+            bm25CandidateIds({
+              workspaceId: params.workspaceId,
+              queryText: "",
+              bm25Query,
+              limit: retrieval.topK,
+            }),
+          ),
+        ).then((rankLists) => mergePerChunkBm25Ranks(rankLists))
+      : Promise.resolve(new Map<string, number>()),
     signals.recent && retrieval.recentK > 0
-      ? recentSourceCandidateIds({
+      ? recentWorkspaceCandidateIds({
           workspaceId: params.workspaceId,
-          sourceId: params.sourceId,
           limit: retrieval.recentK,
         })
-      : [],
+      : Promise.resolve([] as string[]),
   ]);
 
-  const base = reciprocalRankFusion(
-    [vectorIds, bm25Ids.slice(0, retrieval.topK)].filter((l) => l.length > 0),
-    { k: retrieval.rrfK, topK: retrieval.topK, pinned: recentIds },
+  // Fill exact cosine distances for BM25-only hits so they compete on the same
+  // similarity scale as vector hits instead of defaulting to 0.
+  const missingDistanceIds = [...bm25Ranks.keys()].filter(
+    (id) => !vectorDistances.has(id),
   );
-  if (base.length === 0) return [];
+  if (vectors.length > 0 && missingDistanceIds.length > 0) {
+    const distanceExpr =
+      vectors.length === 1
+        ? sql<
+            number | null
+          >`${schema.memoryClaims.embedding} <=> ${JSON.stringify(vectors[0])}::vector`
+        : sql<number | null>`least(${sql.join(
+            vectors.map(
+              (v) =>
+                sql`${schema.memoryClaims.embedding} <=> ${JSON.stringify(v)}::vector`,
+            ),
+            sql`, `,
+          )})`;
+    const distRows = await db
+      .select({ id: schema.memoryClaims.id, distance: distanceExpr })
+      .from(schema.memoryClaims)
+      .where(
+        and(
+          retrievableClaims(params.workspaceId),
+          isNotNull(schema.memoryClaims.embedding),
+          inArray(schema.memoryClaims.id, missingDistanceIds),
+        ),
+      );
+    for (const row of distRows) {
+      if (row.distance !== null) vectorDistances.set(row.id, row.distance);
+    }
+  }
+
+  const ids = rankHybridCandidates(
+    vectorDistances,
+    bm25Ranks,
+    retrieval.topK,
+    recentIds,
+  );
+  if (ids.length === 0) return [];
 
   const rows = await db
-    .select({
-      ...candidateColumns,
-      ...(policy === "history_metadata"
-        ? { forgetAfter: schema.memoryClaims.forgetAfter }
-        : {}),
-    })
+    .select(candidateColumns)
     .from(schema.memoryClaims)
     .where(
       and(
-        history
-          ? and(
-              eq(schema.memoryClaims.workspaceId, params.workspaceId),
-              eq(schema.memoryClaims.status, "active"),
-            )
-          : retrievableClaims(params.workspaceId),
-        inArray(
-          schema.memoryClaims.id,
-          lexical ? [...new Set([...base, ...bm25Ids])] : base,
-        ),
+        retrievableClaims(params.workspaceId),
+        inArray(schema.memoryClaims.id, ids),
       ),
     );
-  const lookup = new Map(rows.map((row) => [row.id, row]));
-  const ids = lexical
-    ? balanceCandidates(
-        base,
-        recentIds,
-        bm25Ids.flatMap((id) => {
-          const row = lookup.get(id);
-          return row ? [row] : [];
-        }),
-        params.passages ?? [params.queryText],
-        retrieval.topK,
-      )
-    : base;
-  const prior = await db
-    .select({ id: schema.evidence.claimId, excerpt: schema.evidence.excerpt })
-    .from(schema.evidence)
-    .innerJoin(schema.chunks, eq(schema.evidence.chunkId, schema.chunks.id))
-    .where(
-      and(
-        inArray(schema.evidence.claimId, ids),
-        eq(schema.chunks.workspaceId, params.workspaceId),
-        isNotNull(schema.evidence.startOffset),
-        isNotNull(schema.evidence.endOffset),
-      ),
-    )
-    .orderBy(asc(schema.evidence.createdAt), asc(schema.evidence.id));
-  const byId = new Map<string, CandidateClaim>(rows.map((r) => [r.id, r]));
-  for (const row of prior) {
-    const candidate = byId.get(row.id);
-    if (candidate) {
-      candidate.priorEvidence ??= [];
-      candidate.priorEvidence.push(row.excerpt);
-    }
-  }
+  const byId = new Map<string, CandidateClaim>(
+    rows.map((r) => [
+      r.id,
+      {
+        id: r.id,
+        content: r.content,
+        kind: r.kind,
+        ...(r.occurredAt ? { occurredAt: r.occurredAt } : {}),
+        recordedAt: r.recordedAt,
+        ...(r.forgetAfter ? { forgetAfter: r.forgetAfter } : {}),
+      },
+    ]),
+  );
+  await attachCandidateRelations(params.workspaceId, ids, byId);
   return ids.flatMap((id) => {
     const row = byId.get(id);
     return row ? [row] : [];

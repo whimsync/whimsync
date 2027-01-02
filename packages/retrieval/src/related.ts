@@ -55,9 +55,80 @@ export async function attachRelated(
       .orderBy(distance, c.id, parent)
       .limit(100);
   };
-  const [outgoing, incoming, cited] = await Promise.all([
+  const historyEligible = and(
+    eq(c.workspaceId, workspaceId),
+    filters?.includeExpired
+      ? inArray(c.status, ["active", "expired", "superseded"])
+      : inArray(c.status, ["active", "superseded"]),
+    ...claimFilterConditions(filters),
+  );
+  // Follow outgoing UPDATES links up to 5 hops so superseded version history
+  // surfaces under its live head without returning superseded claims as top-level hits.
+  const updateHistory = async () => {
+    if (!claims.length) return [];
+    const rootByNode = new Map(claims.map((id) => [id, id]));
+    const visited = new Set(claims);
+    let frontier = [...claims];
+    const rows: Array<{
+      id: string;
+      sourceId: string;
+      content: string;
+      occurredAt: Date | null;
+      forgetAfter: Date | null;
+      status: typeof schema.memoryClaims.$inferSelect.status;
+      distance: number | null;
+      parent: string;
+      relation: "UPDATES";
+    }> = [];
+    for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
+      const step = await db
+        .select({
+          ...fields,
+          sourceClaimId: m.sourceClaimId,
+          relation: m.relation,
+        })
+        .from(m)
+        .innerJoin(c, eq(c.id, m.targetClaimId))
+        .where(
+          and(
+            historyEligible,
+            eq(m.workspaceId, workspaceId),
+            eq(m.relation, "UPDATES"),
+            isNull(m.invalidAt),
+            isNull(m.txExpiredAt),
+            inArray(m.sourceClaimId, frontier),
+          ),
+        )
+        .orderBy(distance, c.id, m.sourceClaimId)
+        .limit(100);
+      const next: string[] = [];
+      for (const row of step) {
+        if (visited.has(row.id)) continue;
+        const parent = rootByNode.get(row.sourceClaimId);
+        if (!parent) continue;
+        visited.add(row.id);
+        rootByNode.set(row.id, parent);
+        next.push(row.id);
+        rows.push({
+          id: row.id,
+          sourceId: row.sourceId,
+          content: row.content,
+          occurredAt: row.occurredAt,
+          forgetAfter: row.forgetAfter,
+          status: row.status,
+          distance: row.distance,
+          parent,
+          relation: "UPDATES",
+        });
+      }
+      frontier = next;
+    }
+    return rows;
+  };
+  const [outgoing, incoming, history, cited] = await Promise.all([
     claims.length ? direct(false) : [],
     claims.length ? direct(true) : [],
+    updateHistory(),
     chunks.length
       ? db
           .select({ ...fields, parent: e.chunkId })
@@ -77,6 +148,7 @@ export async function attachRelated(
   ]);
   const seen = new Set(claims);
   const options = [
+    ...history.map((x) => ({ ...x, direction: "outgoing" as const })),
     ...outgoing.map((x) => ({ ...x, direction: "outgoing" as const })),
     ...incoming.map((x) => ({ ...x, direction: "incoming" as const })),
     ...cited.map((x) => ({
@@ -113,10 +185,12 @@ export async function attachRelated(
       occurredAt: x.occurredAt,
       forgetAfter: x.forgetAfter,
       status:
-        x.status === "expired" ||
-        (x.forgetAfter && x.forgetAfter.getTime() <= Date.now())
-          ? "expired"
-          : "active",
+        x.status === "superseded"
+          ? "superseded"
+          : x.status === "expired" ||
+              (x.forgetAfter && x.forgetAfter.getTime() <= Date.now())
+            ? "expired"
+            : "active",
       direction: x.direction,
       relation: x.relation,
     });

@@ -89,9 +89,23 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
     await cleanupWorkerScopes([scope, otherScope]);
   });
 
-  test("past-due active candidates require opt-in at selection and atomic commit", async () => {
+  test("excludes past-due, foreign and pending claims while including future forgetAfter and deduped relations", async () => {
     const job = await seedChunk(scope, "Correction to the orchid observation.");
     const target = await insertClaim(scope, "orchid observation", "active");
+    const futureClaim = await insertClaim(
+      scope,
+      "orchid observation future",
+      "active",
+    );
+    const oldSuperseded = await insertClaim(
+      scope,
+      "orchid observation v0",
+      "active",
+    );
+    await db
+      .update(schema.memoryClaims)
+      .set({ status: "superseded" })
+      .where(eq(schema.memoryClaims.id, oldSuperseded));
     const foreign = await insertClaim(
       otherScope,
       "orchid observation",
@@ -102,39 +116,63 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
       "orchid observation",
       "pending_review",
     );
+    const futureDate = new Date(Date.now() + 86_400_000);
+    const occurredDate = new Date("2024-04-06T00:00:00.000Z");
     await db
       .update(schema.memoryClaims)
       .set({ forgetAfter: new Date(0) })
       .where(inArray(schema.memoryClaims.id, [target, foreign]));
-    const get = (
-      candidatePolicy: "history" | "history_metadata" | "standard",
-    ) =>
-      fetchCandidateClaims({
-        workspaceId: scope.workspaceId,
-        sourceId: scope.sourceId,
-        queryText: "orchid observation",
-        queryEmbedding: Array(768).fill(0.1),
-        retrieval: {
-          strategy: "hybrid_recent",
-          topK: 25,
-          recentK: 5,
-          rrfK: 60,
-          candidatePolicy,
-        },
-      });
-    expect((await get("standard")).some((x) => x.id === target)).toBe(false);
-    const candidates = await get("history_metadata");
-    expect(candidates.find((x) => x.id === target)?.forgetAfter).toEqual(
-      new Date(0),
-    );
+    await db
+      .update(schema.memoryClaims)
+      .set({ forgetAfter: futureDate, occurredAt: occurredDate })
+      .where(eq(schema.memoryClaims.id, futureClaim));
+    await db.insert(schema.memoryRelationships).values({
+      workspaceId: scope.workspaceId,
+      orgId: scope.orgId,
+      sourceClaimId: futureClaim,
+      targetClaimId: oldSuperseded,
+      relation: "UPDATES",
+    });
+
+    const candidates = await fetchCandidateClaims({
+      workspaceId: scope.workspaceId,
+      sourceId: scope.sourceId,
+      queryText: "orchid observation",
+      queryEmbedding: Array(768).fill(0.1),
+      retrieval: {
+        strategy: "hybrid_recent",
+        topK: 25,
+        recentK: 5,
+        rrfK: 60,
+      },
+    });
+    expect(candidates.some((x) => x.id === target)).toBe(false);
     expect(candidates.some((x) => x.id === foreign || x.id === pending)).toBe(
       false,
     );
-    expect(
-      (await get("history")).find((x) => x.id === target),
-    ).not.toHaveProperty("forgetAfter");
+    expect(candidates.some((x) => x.id === oldSuperseded)).toBe(false);
+    const foundFuture = candidates.find((x) => x.id === futureClaim);
+    expect(foundFuture?.forgetAfter).toEqual(futureDate);
+    expect(foundFuture?.occurredAt).toEqual(occurredDate);
+    expect(foundFuture?.relations).toContainEqual(
+      expect.objectContaining({
+        id: oldSuperseded,
+        relation: "UPDATES",
+        direction: "outgoing",
+        status: "superseded",
+        content: "orchid observation v0",
+      }),
+    );
+
     const payload = buildPayload(job, {
-      candidateClaims: candidates,
+      candidateClaims: [
+        {
+          id: target,
+          content: "orchid observation",
+          kind: "fact",
+          recordedAt: new Date(),
+        },
+      ],
       mutations: [
         {
           action: "retract",
@@ -154,7 +192,6 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
       .from(schema.memoryClaims)
       .where(eq(schema.memoryClaims.id, target));
     expect(row.status).toBe("retracted");
-    expect((await get("history")).some((x) => x.id === target)).toBe(false);
   });
   test("a mixed citation carries only verified surviving spans through two updates", async () => {
     const text = "🧪 Pilot uses PostgreSQL and responds in 200ms.";
@@ -181,10 +218,8 @@ describe("Mutation Evaluation & Atomic Status Transition (`evaluateAndApplyMutat
         retrieval: { strategy: "hybrid", topK: 25, recentK: 0, rrfK: 60 },
       });
       expect(
-        candidates
-          .find((c) => c.id === target)
-          ?.priorEvidence?.some((e) => e.includes(keep)),
-      ).toBe(true);
+        candidates.find((c) => c.id === target)?.priorEvidence,
+      ).toBeUndefined();
       const payload = buildPayload(job, {
         candidateClaims: candidates,
         extractedClaims: [extracted(id, "next", content)],

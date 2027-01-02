@@ -86,7 +86,6 @@ async function commitUnit(
   data: ConsolidationJobData,
   sourceMetadata: Record<string, unknown>,
   outcome: UnitOutcome,
-  policy: DreamingConfig["retrieval"]["candidatePolicy"],
 ): Promise<void> {
   const result = outcome.result;
   if (!result) throw new DreamRunError(outcome.error ?? "unit failed");
@@ -120,7 +119,6 @@ async function commitUnit(
     sourceId: data.sourceId,
     spanIds: outcome.unit.chunks.map((c) => c.id),
     sourceMetadata,
-    allowPastDue: policy === "history" || policy === "history_metadata",
     candidateClaims: outcome.candidates,
     extractedClaims,
     memoryRelationships: result.memoryRelationships,
@@ -351,12 +349,7 @@ export async function runConsolidation(
       const outcome = await consolidateUnit(unit, config, unitDeps);
       unitOutcomes.push(outcome);
       try {
-        await commitUnit(
-          data,
-          source.metadata,
-          outcome,
-          config.retrieval.candidatePolicy,
-        );
+        await commitUnit(data, source.metadata, outcome);
         summary.committedUnits++;
       } catch (err) {
         summary.failedUnits++;
@@ -390,6 +383,7 @@ export async function runConsolidation(
           "exact",
           "whitespaceNormalized",
           "markdownNormalized",
+          "chunkFallback",
           "unresolved",
         ] as const)
           total.evidence[key] += counts.evidence[key];

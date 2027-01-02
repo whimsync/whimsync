@@ -10,7 +10,7 @@ export interface SearchResult {
         | typeof schema.memoryRelationships.$inferSelect.relation
         | "EVIDENCE";
       direction: "incoming" | "outgoing";
-      status: "active" | "expired";
+      status: "active" | "expired" | "superseded";
       forgetAfter: Date | null;
     }
   >;

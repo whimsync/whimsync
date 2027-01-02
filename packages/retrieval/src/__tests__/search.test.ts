@@ -499,3 +499,72 @@ test("bounded links honor source, state, direction and evidence", async () => {
     relation: "EVIDENCE",
   });
 });
+
+test("attaches multi-hop superseded UPDATES history under active claim without exposing retracted or pending", async () => {
+  const ws = await seedWorkspace();
+  const v1 = await ws.addClaim("budget 9500", 0.9, { status: "superseded" });
+  const v2 = await ws.addClaim("budget 8500", 0.92, { status: "superseded" });
+  const v3 = await ws.addClaim("zebra budget 12000", 0.95);
+  const retracted = await ws.addClaim("budget retracted", 0.99, {
+    status: "retracted",
+  });
+  const pending = await ws.addClaim("budget pending", 0.99, {
+    status: "pending_review",
+  });
+  await db.insert(schema.memoryRelationships).values([
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v3,
+      targetClaimId: v2,
+      relation: "UPDATES" as const,
+    },
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v2,
+      targetClaimId: v1,
+      relation: "UPDATES" as const,
+    },
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v3,
+      targetClaimId: retracted,
+      relation: "UPDATES" as const,
+    },
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v3,
+      targetClaimId: pending,
+      relation: "UPDATES" as const,
+    },
+  ]);
+
+  const { results } = await ws.search({
+    query: "zebra budget",
+    limit: 5,
+    relatedLimit: 5,
+  });
+  expect(results.map((r) => r.id)).toEqual([v3]);
+  const relIds = (results[0].related ?? []).map((r) => ({
+    id: r.id,
+    relation: r.relation,
+    status: r.status,
+    direction: r.direction,
+  }));
+  expect(relIds).toHaveLength(2);
+  expect(relIds).toContainEqual({
+    id: v2,
+    relation: "UPDATES",
+    status: "superseded",
+    direction: "outgoing",
+  });
+  expect(relIds).toContainEqual({
+    id: v1,
+    relation: "UPDATES",
+    status: "superseded",
+    direction: "outgoing",
+  });
+});

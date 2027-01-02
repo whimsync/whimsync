@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import { resolveDreamingConfig } from "@whimsync/core";
 import {
   balanceCandidates,
+  mergePerChunkBm25Ranks,
   mergePerChunkVectorHits,
+  rankHybridCandidates,
 } from "../cognitive/candidateRanking";
 
 test("lexical promotion preserves recent pins and the existing budget", () => {
@@ -31,15 +33,40 @@ test("unicode matching deduplicates pins without losing ranked results", () => {
   expect(result).toEqual(["a", "b", "c", "d", "z", "recent"]);
   expect(new Set(result).size).toBe(base.length);
 });
-test("history requires explicit configuration", () => {
-  expect(resolveDreamingConfig({}).retrieval.candidatePolicy).toBeUndefined();
+test("candidatePolicy env branching is removed in favor of one fixed policy", () => {
+  expect("candidatePolicy" in resolveDreamingConfig({}).retrieval).toBe(false);
   expect(
-    resolveDreamingConfig({ DREAM_CANDIDATE_POLICY: "history_metadata" })
-      .retrieval.candidatePolicy,
-  ).toBe("history_metadata");
-  expect(() =>
-    resolveDreamingConfig({ DREAM_CANDIDATE_POLICY: "all" }),
-  ).toThrow();
+    "candidatePolicy" in
+      resolveDreamingConfig({ DREAM_CANDIDATE_POLICY: "history_metadata" })
+        .retrieval,
+  ).toBe(false);
+});
+
+test("per-chunk BM25 pooling keeps each claim's best rank", () => {
+  const ranks = mergePerChunkBm25Ranks([
+    ["c1", "c2", "c3"],
+    ["c4", "c2", "c5"],
+  ]);
+  expect(ranks.get("c1")).toBe(0);
+  expect(ranks.get("c4")).toBe(0);
+  expect(ranks.get("c2")).toBe(1);
+  expect(ranks.get("c3")).toBe(2);
+  expect(ranks.get("c5")).toBe(2);
+});
+
+test("rankHybridCandidates prevents weak BM25 hits from displacing strong vector matches and appends pins", () => {
+  const distances = new Map([
+    ["strong-1", 0.08], // sim 0.92
+    ["strong-2", 0.12], // sim 0.88
+    ["weak-lex", 0.65], // sim 0.35 even at BM25 rank 0!
+  ]);
+  const bm25 = new Map([
+    ["weak-lex", 0], // bonus +0.03 -> 0.38
+    ["strong-2", 1], // bonus +0.027 -> 0.907
+  ]);
+  expect(
+    rankHybridCandidates(distances, bm25, 2, ["recent-1", "strong-1"]),
+  ).toEqual(["strong-1", "strong-2", "recent-1"]);
 });
 
 test("per-chunk vector pooling keeps each claim's closest chunk distance", () => {

@@ -247,8 +247,12 @@ export async function evaluateAndApplyMutations(
         continue;
       const sourceUUID = tempIdToUUID.get(rel.sourceTempId);
       const targetUUID = tempIdToUUID.get(rel.targetIdOrTempId);
-      if (!targetUUID || !sourceUUID)
-        throw Error("Unknown semantic edge endpoint");
+      if (!targetUUID || !sourceUUID) {
+        console.warn(
+          `[MutationEngine] Skipping semantic edge with unknown endpoint (${rel.sourceTempId} -> ${rel.targetIdOrTempId}) in source ${payload.sourceId}.`,
+        );
+        continue;
+      }
       if (
         supersededIds.includes(sourceUUID) ||
         supersededIds.includes(targetUUID)
