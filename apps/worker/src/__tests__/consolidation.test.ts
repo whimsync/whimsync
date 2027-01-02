@@ -443,12 +443,18 @@ describe("Consolidation run (`runConsolidation`)", () => {
       content: "Retried units keep one copy of the ledger decision.",
       evidence: [{ chunkIndex: 0, excerpt: "strict ACID matters most" }],
     };
+    const claim2 = {
+      ...decisionResult().claims[0],
+      tempId: "c2",
+      content: "Second claim to anchor an invalid rollback edge.",
+      evidence: [{ chunkIndex: 0, excerpt: "strict ACID matters most" }],
+    };
     const extractWith = (
       memoryRelationships: CognitiveExtractionResult["memoryRelationships"],
     ) => ({
       jev: fakeJev,
       extract: async (): Promise<CognitiveExtractionResult> => ({
-        claims: [claim],
+        claims: [claim, claim2],
         memoryRelationships,
         entityRelationships: [],
         mutations: [],
@@ -465,19 +471,20 @@ describe("Consolidation run (`runConsolidation`)", () => {
           ),
         );
 
-    // A relationship to a claim that does not exist rolls the commit back
-    const hallucinatedEdge = {
+    // Force a DB error inside the commit transaction (invalid enum value) so
+    // it rolls back and discards pending claims before retry.
+    const invalidEdge = {
       sourceTempId: claim.tempId,
-      targetIdOrTempId: crypto.randomUUID(),
-      relation: "DERIVES" as const,
-      reason: "points at a claim that was never stored",
+      targetIdOrTempId: claim2.tempId,
+      relation: "INVALID_REL" as unknown as "DERIVES",
+      reason: "forces Postgres enum error to exercise rollback cleanup",
     };
     const failure = await runConsolidation(
       { ...scope, mode: "instant" },
       {
         finalAttempt: false,
         config: CONFIG,
-        deps: extractWith([hallucinatedEdge]),
+        deps: extractWith([invalidEdge]),
       },
     ).catch((err: unknown) => err);
     expect(failure).toBeInstanceOf(Error);
