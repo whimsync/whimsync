@@ -424,8 +424,13 @@ describe("Conditional overlap", () => {
     expect(chunks.length).toBeGreaterThan(2);
     const part = chunks.filter((c) => c.headingPath === "# Doc > ## Part");
     expect(part.length).toBeGreaterThan(2);
-    for (const chunk of part) {
+    // The opening chunk merges the contiguous ancestor heading; continuations
+    // only prepend the innermost heading prefix.
+    expect(part[0].text.startsWith("# Doc\n\n## Part\n\n")).toBe(true);
+    for (const chunk of part.slice(1)) {
       expect(chunk.text).not.toContain("# Doc");
+    }
+    for (const chunk of part) {
       expect(chunk.text.split("## Part").length - 1).toBe(1);
     }
   });
@@ -551,18 +556,20 @@ describe("Orphan merging", () => {
 });
 
 describe("Size limits and section boundaries", () => {
-  it("a section's first chunk fits and leaves out its parent heading", async () => {
+  it("merges an ancestor heading into the first child chunk and leaves continuation chunks clean", async () => {
     const parent = `# ${"Parent heading words ".repeat(2).trim()}`;
     const source = `${parent}\n\n### Child\n\n${sentences(10, "Child")}`;
     for (const size of [160, 200, 240, 300]) {
       const chunks = await splitMarkdownContent(source, size);
       const child = chunks.filter((c) => c.headingPath?.endsWith("### Child"));
-      expect(child[0].text.startsWith("### Child")).toBe(true);
+      expect(child[0].text.startsWith(`${parent}\n\n### Child`)).toBe(true);
       // Merged orphans may reach 1.5×; nothing goes past it
       for (const chunk of child) {
         expect(chunk.text.length).toBeLessThanOrEqual(Math.floor(size * 1.5));
-        expect(chunk.text).not.toContain(parent);
         expect(chunk.headingPath).toBe(`${parent} > ### Child`);
+      }
+      for (const chunk of child.slice(1)) {
+        expect(chunk.text).not.toContain(parent);
       }
     }
   });
@@ -583,7 +590,9 @@ describe("Size limits and section boundaries", () => {
     const chunks = await splitMarkdownContent(source);
     const install = chunks.filter((c) => c.headingPath?.endsWith("## Install"));
     expect(
-      body(install[0]).startsWith("## Install\n\nInstall sentence 0"),
+      body(install[0]).startsWith(
+        "# Guide\n\n## Install\n\nInstall sentence 0",
+      ),
     ).toBe(true);
     for (const chunk of chunks) {
       expect(chunk.text.length).toBeLessThanOrEqual(1200);
@@ -652,7 +661,7 @@ describe("Size limits and section boundaries", () => {
     expect(body(notes[0])).not.toContain("Second note.");
   });
 
-  it("skips standalone heading-only sections while preserving parent headingPath and exact offsets", async () => {
+  it("merges ancestor headings into chunk 0 while skipping empty siblings and trailing headings", async () => {
     const source = [
       "### Parent Section",
       "",
@@ -672,9 +681,38 @@ describe("Size limits and section boundaries", () => {
     );
     expect(chunks).toHaveLength(2);
     expect(chunks[0].headingPath).toBe("### Parent Section > #### Child One");
-    expect(chunks[0].text).toContain("First subsection body text.");
+    expect(chunks[0].text).toBe(
+      "### Parent Section\n\n#### Child One\nFirst subsection body text.",
+    );
     expect(chunks[1].headingPath).toBe("### Final Section");
-    expect(chunks[1].text).toContain("Final body text.");
+    expect(chunks[1].text).toBe("### Final Section\nFinal body text.");
+    for (const chunk of chunks) {
+      expect(chunk.offsetsApproximate).toBe(false);
+      expect(
+        source.slice(chunk.chunkStartOffset ?? -1, chunk.chunkEndOffset ?? -1),
+      ).toBe(body(chunk));
+    }
+  });
+
+  it("merges # Project Apollo into chunk 0 while preserving headingPath for sibling ## Budget", async () => {
+    const source = [
+      "# Project Apollo",
+      "## Status",
+      "Launch on June 1.",
+      "## Budget",
+      "$50k remaining.",
+    ].join("\n");
+    const chunks = calculateChunkOffsets(
+      source,
+      await splitMarkdownContent(source, 600),
+    );
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].text).toBe(
+      "# Project Apollo\n## Status\nLaunch on June 1.",
+    );
+    expect(chunks[0].headingPath).toBe("# Project Apollo > ## Status");
+    expect(chunks[1].text).toBe("## Budget\n$50k remaining.");
+    expect(chunks[1].headingPath).toBe("# Project Apollo > ## Budget");
     for (const chunk of chunks) {
       expect(chunk.offsetsApproximate).toBe(false);
       expect(

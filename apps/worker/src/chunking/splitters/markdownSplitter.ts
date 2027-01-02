@@ -21,29 +21,61 @@ export class MarkdownHeaderSplitter {
     const sections: Array<{
       section: HeaderSplitSection;
       headingOnly: boolean;
+      level: number;
     }> = [];
 
     // Header stack stores current hierarchical path: { level, heading }
     let headerStack: Array<{ level: number; heading: string }> = [];
     let currentLines: string[] = [];
+    let pendingAncestors: Array<{ level: number; lines: string[] }> = [];
     let inCodeFence = false;
 
     const flushSection = () => {
       if (currentLines.length > 0) {
         const text = currentLines.join("\n").trim();
         if (text) {
-          const ownHeading = headerStack[headerStack.length - 1]?.heading;
-          sections.push({
-            section: {
-              content: text,
-              headingPath:
-                headerStack.length > 0
-                  ? headerStack.map((h) => h.heading).join(" > ")
-                  : null,
-              headings: headerStack.map((h) => h.heading),
-            },
-            headingOnly: ownHeading !== undefined && text === ownHeading,
-          });
+          const own = headerStack[headerStack.length - 1];
+          const headingOnly = own !== undefined && text === own.heading;
+          if (headingOnly) {
+            // Keep contiguous ancestor heading-only sections (preserving exact
+            // blank lines) to merge into their first child body chunk. If a
+            // sibling or shallower heading follows, discard the empty heading.
+            if (
+              pendingAncestors.length > 0 &&
+              pendingAncestors[pendingAncestors.length - 1].level >= own.level
+            ) {
+              pendingAncestors = [];
+            }
+            pendingAncestors.push({
+              level: own.level,
+              lines: [...currentLines],
+            });
+          } else {
+            let mergedLines = currentLines;
+            if (
+              own !== undefined &&
+              pendingAncestors.length > 0 &&
+              pendingAncestors.every((p) => p.level < own.level)
+            ) {
+              mergedLines = [
+                ...pendingAncestors.flatMap((p) => p.lines),
+                ...currentLines,
+              ];
+            }
+            pendingAncestors = [];
+            sections.push({
+              section: {
+                content: mergedLines.join("\n").trim(),
+                headingPath:
+                  headerStack.length > 0
+                    ? headerStack.map((h) => h.heading).join(" > ")
+                    : null,
+                headings: headerStack.map((h) => h.heading),
+              },
+              headingOnly: false,
+              level: own?.level ?? 0,
+            });
+          }
         }
         currentLines = [];
       }
@@ -85,13 +117,24 @@ export class MarkdownHeaderSplitter {
     }
 
     flushSection();
-    // Skip standalone heading-only sections (consecutive or trailing headings
-    // with no body text) while keeping their hierarchy on child sections. If the
-    // entire document consists solely of headings, keep them so input isn't lost.
-    const withBody = sections.filter((entry) => !entry.headingOnly);
-    return (withBody.length > 0 ? withBody : sections).map(
-      (entry) => entry.section,
-    );
+    // If the entire document consists solely of headings (no body sections),
+    // emit the buffered heading lines so input isn't lost.
+    if (sections.length === 0 && pendingAncestors.length > 0) {
+      return [
+        {
+          content: pendingAncestors
+            .flatMap((p) => p.lines)
+            .join("\n")
+            .trim(),
+          headingPath:
+            headerStack.length > 0
+              ? headerStack.map((h) => h.heading).join(" > ")
+              : null,
+          headings: headerStack.map((h) => h.heading),
+        },
+      ];
+    }
+    return sections.map((entry) => entry.section);
   }
 }
 
@@ -258,10 +301,23 @@ function mergeOrphanedChunks(
   return result;
 }
 
+function leadingHeadingEnd(text: string, ownHeading: string): number {
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const end = offset + line.length;
+    const trimmed = line.trim();
+    if (trimmed === ownHeading) return end + (end < text.length ? 1 : 0);
+    if (trimmed !== "" && !/^#{1,6}\s+/.test(trimmed)) return 0;
+    offset = end + 1;
+  }
+  return 0;
+}
+
 /**
  * Splits Markdown text:
  * 1. Extracts all code fences (```lang ... ```).
- * 2. Runs MarkdownHeaderSplitter along #, ## ... preserving hierarchical header paths.
+ * 2. Runs MarkdownHeaderSplitter along #, ## ... preserving hierarchical header
+ *    paths and merging contiguous ancestor heading lines into the first child.
  * 3. Splits each section's prose into verbatim spans and its code fences into
  *    code-chunk AST chunks, leaving room for the heading and overlap.
  * 4. Merges orphaned fragments into their neighbours.
@@ -405,13 +461,11 @@ export async function splitMarkdownContent(
       body.block &&
       prev?.block?.id === body.block.id
     ) {
-      // Overlap never repeats the section's heading line
+      // Overlap never repeats the section's heading line(s)
       const prevOwnHeading = prev.headings[prev.headings.length - 1];
       const headingLineEnd =
-        prev.opensSection &&
-        prevOwnHeading !== undefined &&
-        prev.text.startsWith(prevOwnHeading)
-          ? body.block.text.indexOf("\n", prev.start) + 1
+        prev.opensSection && prevOwnHeading !== undefined
+          ? leadingHeadingEnd(prev.text, prevOwnHeading)
           : 0;
       const from = overlapStart(
         body.block.text,
@@ -426,7 +480,7 @@ export async function splitMarkdownContent(
     const startsWithOwnHeading =
       body.opensSection &&
       ownHeading !== undefined &&
-      text.startsWith(ownHeading);
+      leadingHeadingEnd(text, ownHeading) > 0;
     const prefix = startsWithOwnHeading
       ? ""
       : headingPrefix(body.headings, maxPrefixLength);

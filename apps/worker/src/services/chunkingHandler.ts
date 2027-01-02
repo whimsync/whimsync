@@ -99,6 +99,15 @@ const describeContent = (text: string): SourceContent => ({
 // Each retry means another writer changed the source while we embedded
 const MAX_APPEND_ATTEMPTS = 10;
 
+function chunkEmbeddingText(text: string, headingPath: string | null): string {
+  if (!headingPath?.includes(" > ")) return text;
+  const missing = headingPath
+    .split(" > ")
+    .slice(0, -1)
+    .filter((h) => !text.includes(h));
+  return missing.length ? `${missing.join(" > ")}\n\n${text}` : text;
+}
+
 /**
  * Only prose is merged into the tail: JSON and code are split along their
  * structure, which a cut at the tail would break, and a missing heading path
@@ -195,7 +204,7 @@ async function indexAppend(
     const tailText = head && tail ? `${tail.rawText}\n${head}` : null;
     const embeddings = await deps.embedBatch([
       ...(tailText ? [tailText] : []),
-      ...records.map((r) => r.rawText),
+      ...records.map((r) => chunkEmbeddingText(r.rawText, r.headingPath)),
     ]);
 
     const persisted = await deps.repo.persistIndexedChunks({
@@ -387,7 +396,7 @@ export async function handleChunkingJob(
 
           const records = deps.repo.buildRecords(scope, chunks);
           const embeddings = await indexing.embedBatch(
-            records.map((r) => r.rawText),
+            records.map((r) => chunkEmbeddingText(r.rawText, r.headingPath)),
           );
           await deps.repo.persistIndexedChunks({
             scope,

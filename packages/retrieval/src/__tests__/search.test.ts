@@ -568,3 +568,22 @@ test("attaches multi-hop superseded UPDATES history under active claim without e
     direction: "outgoing",
   });
 });
+
+test("prepends missing ancestor headings from headingPath without duplicating merged headings", async () => {
+  const { addChunk, search } = await seedWorkspace();
+  const c0 = await addChunk(
+    "# Project Apollo\n## Status\nLaunch on June 1.",
+    0.9,
+    {
+      headingPath: "# Project Apollo > ## Status",
+    },
+  );
+  const c1 = await addChunk("## Budget\n$50k remaining.", 0.85, {
+    headingPath: "# Project Apollo > ## Budget",
+  });
+  const { results } = await search({ query: "Project Apollo", limit: 5 });
+  const r0 = results.find((r) => r.id === c0);
+  const r1 = results.find((r) => r.id === c1);
+  expect(r0?.content).toBe("# Project Apollo\n## Status\nLaunch on June 1.");
+  expect(r1?.content).toBe("# Project Apollo\n\n## Budget\n$50k remaining.");
+});
