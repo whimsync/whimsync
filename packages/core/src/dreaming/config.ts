@@ -97,12 +97,8 @@ export const DreamingConfigSchema = z.object({
   retrieval: z.object({
     strategy: z.enum(RETRIEVAL_STRATEGIES),
     topK: z.number().int().min(0).max(100),
-    /** Most recent same-source claims added by `hybrid_recent`. */
+    /** Most recent workspace-wide active claims appended by `hybrid_recent`. */
     recentK: z.number().int().min(0).max(50),
-    /** Optional worker candidate selection and history visibility. */
-    candidatePolicy: z
-      .enum(["standard", "lexical", "history", "history_metadata"])
-      .optional(),
     rrfK: z.number().int().min(1),
   }),
   consolidation: z
@@ -250,8 +246,6 @@ export function dreamingOverridesFromEnv(
       strategy: env.DREAM_RETRIEVAL as RetrievalStrategy | undefined,
       topK: num(env.DREAM_RETRIEVAL_TOP_K),
       recentK: num(env.DREAM_RETRIEVAL_RECENT_K),
-      candidatePolicy:
-        env.DREAM_CANDIDATE_POLICY as DreamingConfig["retrieval"]["candidatePolicy"],
       rrfK: num(env.DREAM_RETRIEVAL_RRF_K),
     },
     consolidation: {

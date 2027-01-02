@@ -96,7 +96,9 @@ test("content guidance is scoped, deduplicated and separate from source data", (
   ]);
   expect(dialogue).toContain("For dialogue");
   expect(dialogue).not.toContain("Across all bullets for a named project");
-  expect(dialogue).toContain("Resolve them against the applicable source date");
+  expect(dialogue).toContain(
+    "Make relative times self-contained against the applicable source date",
+  );
   expect(dialogue).toContain("Return mutations as []");
   expect(dialogue).not.toContain("replacementTempId");
 });

@@ -4,6 +4,16 @@ import { z } from "zod";
 export const CLAIM_KINDS = ["fact", "preference", "decision", "goal"] as const;
 export type ClaimKind = (typeof CLAIM_KINDS)[number];
 
+export interface CandidateRelation {
+  id: string;
+  relation: "UPDATES" | "CONTRADICTS" | "DERIVES" | "EXTENDS";
+  direction: "incoming" | "outgoing";
+  status: "active" | "expired" | "superseded";
+  /** Present only when the linked claim is not already in `candidates`. */
+  occurredAt?: Date | null;
+  content?: string;
+}
+
 /**
  * Candidate claim passed to the LLM during candidate retrieval (`extractChunkClaims`).
  */
@@ -11,9 +21,12 @@ export interface CandidateClaim {
   id: string;
   content: string;
   kind: ClaimKind;
+  occurredAt?: Date | null;
   recordedAt: Date;
   forgetAfter?: Date | null;
-  /** Verbatim support for this version, available only for selective carry-forward. */
+  /** Graph edges on this candidate; omits duplicate content when the peer is also a candidate. */
+  relations?: CandidateRelation[];
+  /** Verbatim support for this version (kept on type for callers/tests; not hydrated by default). */
   priorEvidence?: string[];
 }
 
@@ -26,12 +39,12 @@ export const ProposedClaimEvidenceSchema = z.object({
     .int()
     .min(0)
     .describe(
-      "Zero-based integer N from the `[chunk N]` header in the Episode Text where this excerpt appears.",
+      "Exact integer N from the `[chunk N]` header in `passages` where this excerpt appears.",
     ),
   excerpt: z
     .string()
     .describe(
-      "The exact verbatim substring inside `[chunk N]` supporting this claim.",
+      "Exact verbatim, contiguous substring inside `[chunk N]` supporting this claim. Never join separate sentences with '...'; emit a separate item per span.",
     ),
 });
 export type ProposedClaimEvidence = z.infer<typeof ProposedClaimEvidenceSchema>;
@@ -43,44 +56,44 @@ export const ProposedClaimSchema = z.object({
   tempId: z
     .string()
     .describe(
-      "A temporary unique ID (e.g., 'claim_1') used inside this extraction result to reference this new claim before insertion.",
+      "Unique temporary ID (e.g., 'claim_1') used inside this response to link evidence, relationships, and update mutations.",
     ),
   content: z
     .string()
     .describe(
-      "The complete, self-contained claim with its supported rationale and constraints. For a replacement, restate all still-valid facts from its target and the resulting state. Omit correction history and obsolete values.",
+      "The complete, self-contained claim naming its subject, concrete names/titles/occasions, exact quantities with scope, and stated/resolved dates. For a replacement, restate all still-valid facts from its target and the resulting state. Omit correction history and obsolete values.",
     ),
   kind: z
     .enum(CLAIM_KINDS)
     .describe(
-      "The classification of this claim: 'fact', 'preference', 'decision', or 'goal'.",
+      "Claim classification: 'fact' (established states/events), 'preference' (inclinations), 'decision' (choices), or 'goal' (intended outcomes).",
     ),
   confidence: z
     .number()
     .min(0)
     .max(1)
     .describe(
-      "Confidence score between 0.0 and 1.0 supporting this extraction.",
+      "Confidence score between 0.0 and 1.0 reflecting how directly the cited excerpts support this claim.",
     ),
   categories: z
     .array(z.string())
-    .describe("List of high-level categories/tags relevant to this claim."),
+    .describe("Short high-level topic tags relevant to this claim."),
   occurredAt: z
     .string()
     .nullable()
     .describe(
-      "ISO-8601 date or timestamp at which the claim became true, only when the episode text states or clearly implies it (e.g. '2024-03-01'). Null otherwise.",
+      "ISO-8601 date or timestamp for when the event/state occurred, including session header dates ('Session date: ...') and resolved relative dates (also keep the date in `content`). Never copy `processing_time` into `occurredAt` or `content`. Null if unsupported.",
     ),
   forgetAfter: z
     .string()
     .nullable()
     .describe(
-      "ISO-8601 timestamp after which this claim stops being useful, only for temporary events or states (e.g. an exam tomorrow, a trip next week). Null for durable claims.",
+      "ISO-8601 timestamp after which this claim stops being useful — set for temporary plans, upcoming deadlines, short-lived schedules, or expiring links (use `processing_time` only if no source date exists). Null for durable facts.",
     ),
   evidence: z
     .array(ProposedClaimEvidenceSchema)
     .describe(
-      "Verbatim chunk citations (`chunkIndex` and `excerpt`) from the Episode Text supporting this claim.",
+      "Verbatim, contiguous chunk citations (`chunkIndex` and `excerpt`) taken strictly from `passages`. `context` is read-only background and is never cited.",
     ),
 });
 export type ProposedClaim = z.infer<typeof ProposedClaimSchema>;
@@ -91,20 +104,20 @@ export type ProposedClaim = z.infer<typeof ProposedClaimSchema>;
 export const ProposedMemoryRelationshipSchema = z.object({
   sourceTempId: z
     .string()
-    .describe("The tempId of the newly proposed claim acting as the source."),
+    .describe("The `tempId` of the newly proposed claim acting as the source."),
   targetIdOrTempId: z
     .string()
     .describe(
-      "The UUID (`targetClaimId`) of an existing candidate claim or the `tempId` of another newly proposed claim acting as the target.",
+      "UUID from `candidates` or `tempId` of another new claim. For EXTENDS, MUST be an existing candidate UUID from `candidates`, never a `tempId`.",
     ),
   relation: z
     .enum(["CONTRADICTS", "DERIVES", "EXTENDS"])
     .describe(
-      "CONTRADICTS for unresolved conflicting accounts. DERIVES when the source follows directly from the target. EXTENDS for material progress on a supplied prior. Version links are automatic.",
+      "CONTRADICTS for unresolved conflicting accounts (including explicit denials vs dated claims). DERIVES for an explicitly supported consequence/rationale. EXTENDS for material progress on a supplied candidate UUID. Updates already create automatic UPDATES edges — do not duplicate them here.",
     ),
   reason: z
     .string()
-    .describe("Brief justification explaining why this relationship exists."),
+    .describe("Brief justification naming the specific link or conflict."),
 });
 export type ProposedMemoryRelationship = z.infer<
   typeof ProposedMemoryRelationshipSchema
@@ -122,7 +135,7 @@ export const ProposedEntityRelationshipSchema = z.object({
   predicate: z
     .string()
     .describe(
-      "The action or relationship predicate connecting subject to object (e.g., 'uses', 'moved_to', 'likes').",
+      "Snake_case predicate connecting subject to object (e.g., 'uses', 'moved_to', 'likes').",
     ),
   object: z
     .string()
@@ -132,15 +145,15 @@ export const ProposedEntityRelationshipSchema = z.object({
   context: z
     .string()
     .describe(
-      "The domain or context where this relationship applies (e.g., 'engineering', 'personal').",
+      "Domain or context where this relationship applies (e.g., 'engineering', 'personal').",
     ),
   reason: z
     .string()
-    .describe("Why this quintuplet was extracted from the text."),
+    .describe("Brief reason why this quintuplet is supported by the claim."),
   sourceTempId: z
     .string()
     .describe(
-      "The tempId of the newly proposed claim from which this quintuplet was derived.",
+      "The `tempId` of the newly proposed claim from which this quintuplet was derived.",
     ),
 });
 export type ProposedEntityRelationship = z.infer<
@@ -149,12 +162,14 @@ export type ProposedEntityRelationship = z.infer<
 
 /**
  * Zod schema for proposed mutations against existing candidate claims (`mutations`).
+ * Includes `retract` for database/engine backwards compatibility; LLM extraction
+ * output schema (`CognitiveExtractionResultJsonSchema`) exposes only `update`.
  */
 export const ProposedMutationSchema = z.object({
   targetClaimId: z
     .string()
     .describe(
-      "The database UUID of the existing candidate claim from the prompt.",
+      "Database UUID of the existing candidate claim from `candidates`.",
     ),
   action: z
     .enum(["update", "retract"])
@@ -165,22 +180,64 @@ export const ProposedMutationSchema = z.object({
     .array(z.string())
     .optional()
     .describe(
-      "For an update, exact contiguous excerpts from this target's priorEvidence still supporting unchanged facts. Exclude obsolete portions. Otherwise [].",
+      "Exact contiguous excerpts from this target's `priorEvidence` still supporting unaffected facts (zero obsolete/conflicting values). Otherwise [].",
     ),
   replacementTempId: z
     .string()
     .nullable()
     .optional()
     .describe(
-      "Required when action is 'update': the `tempId` of the new claim in `claims` that replaces targetClaimId.",
+      "Required for 'update': the `tempId` of the new claim in `claims` containing the complete resulting state.",
     ),
   reason: z
     .string()
     .describe(
-      "Explain the change or retraction here. Keep correction history out of the replacement content.",
+      "State which specific assertion became false, outdated, or withdrawn; keep correction history and obsolete values here only.",
     ),
 });
 export type ProposedMutation = z.infer<typeof ProposedMutationSchema>;
+
+/**
+ * LLM-facing mutation schema: restricts structured generation to `update` so
+ * a single model pass can never hard-retract unrelated prior candidates, and
+ * omits `retainedEvidence` because `priorEvidence` is no longer sent to the LLM.
+ */
+export const LlmMutationSchema = ProposedMutationSchema.omit({
+  retainedEvidence: true,
+}).extend({
+  action: z
+    .enum(["update"])
+    .describe(
+      "Always 'update' — supersedes targetClaimId with a replacement claim in `claims`. Never attempt to delete unrelated candidates.",
+    ),
+  replacementTempId: z
+    .string()
+    .describe(
+      "Required: the `tempId` of the new claim in `claims` containing the complete resulting state.",
+    ),
+});
+
+/**
+ * Compact state-machine checklist emitted before `claims` and `mutations` so
+ * low/no-thinking models ground candidate matching without open-ended loops.
+ */
+export const ExtractionPlanSchema = z.object({
+  source: z
+    .string()
+    .describe(
+      "One short line: what `passages` contains, speaker/author, and anchor date if stated.",
+    ),
+  relevantCandidates: z
+    .array(z.string())
+    .describe(
+      "UUIDs from `candidates` whose exact subject and property overlap `passages` (potential updates, extensions, or conflicts). Empty [] if none.",
+    ),
+  leaveUnchanged: z
+    .string()
+    .describe(
+      "One short phrase noting that unrelated candidates in `candidates` stay active as-is.",
+    ),
+});
 
 /**
  * Evidence resolved against the consolidated chunks: `chunkId` is the chunk
@@ -198,32 +255,48 @@ export interface EvidenceWithOffsets {
  * Master Zod schema representing the single structured response from the consolidation model.
  */
 export const CognitiveExtractionResultSchema = z.object({
+  plan: ExtractionPlanSchema.optional().describe(
+    "Compact checklist filled FIRST before writing claims and mutations. Keep each field to one short line.",
+  ),
   claims: z
     .array(ProposedClaimSchema)
-    .describe("List of newly proposed memory claims with inline evidence."),
+    .describe(
+      "Newly proposed memory claims from `passages` with inline evidence.",
+    ),
   memoryRelationships: z
     .array(ProposedMemoryRelationshipSchema)
-    .describe("List of semantic relationship edges between claims."),
+    .describe(
+      "Semantic relationship edges between claims (CONTRADICTS, DERIVES, EXTENDS).",
+    ),
   entityRelationships: z
     .array(ProposedEntityRelationshipSchema)
-    .describe("List of entity quintuplets extracted from the episode."),
+    .describe("Entity quintuplets grounded in the newly proposed claims."),
   mutations: z
     .array(ProposedMutationSchema)
     .describe(
-      "Only candidate prior claims that are updated or retracted; omit unchanged candidates.",
+      "Only prior candidates from `candidates` directly updated by a new claim in `claims`; omit unchanged candidates.",
     ),
 });
 export type CognitiveExtractionResult = z.infer<
   typeof CognitiveExtractionResultSchema
 >;
 
+const LlmExtractionResultSchema = CognitiveExtractionResultSchema.extend({
+  mutations: z
+    .array(LlmMutationSchema)
+    .describe(
+      "Only prior candidates from `candidates` directly updated by a new claim in `claims`; omit unchanged candidates. Most candidates naturally stay unchanged.",
+    ),
+});
+
 /**
- * JSON Schema for `CognitiveExtractionResultSchema`, generated with Zod v4's native
- * converter and sent to Gemini as `responseJsonSchema` to enforce structured output.
+ * JSON Schema sent to the consolidation model as `responseJsonSchema` /
+ * `json_schema` to enforce structured output. Excludes `retract` so model
+ * output can never delete prior candidates.
  * (`zod-to-json-schema` does not support Zod v4 and silently emits an empty schema.)
  */
 export const CognitiveExtractionResultJsonSchema = z.toJSONSchema(
-  CognitiveExtractionResultSchema,
+  LlmExtractionResultSchema,
 );
 
 /**

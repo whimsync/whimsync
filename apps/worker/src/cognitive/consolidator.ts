@@ -89,6 +89,7 @@ export function ingestionStats(ingestionId: string, contentType?: string) {
       exact: 0,
       whitespaceNormalized: 0,
       markdownNormalized: 0,
+      chunkFallback: 0,
       unresolved: 0,
     },
   };
@@ -236,15 +237,42 @@ export function groundedResult(
     stats.set(id, row);
     return row;
   }
+  const byIndex = new Map(chunks.map((c) => [c.index, c]));
   const claims: CognitiveExtractionResult["claims"] = [];
   const evidence: ResolvedEvidence[] = [];
   for (const { claim, citations } of resolveClaims(result.claims, chunks)) {
-    const valid = citations.filter((e) => e.resolved.chunkId);
+    const resolved = citations.filter((e) => e.resolved.chunkId);
+    // Option B hybrid fallback: when no excerpt matched verbatim (e.g. slight
+    // paraphrase or pronoun shift), preserve the claim and link it to the real
+    // in-unit chunk (null offsets) rather than silently dropping it. Reject
+    // fabricated ellipsis splices and chunkIndex values absent from `passages`.
+    const fallback = resolved.length
+      ? []
+      : claim.evidence.flatMap((ev) => {
+          const excerpt = ev.excerpt.trim();
+          const chunk = byIndex.get(ev.chunkIndex);
+          if (!chunk || !excerpt || ELLIPSIS_RE.test(excerpt)) return [];
+          return [
+            {
+              resolved: {
+                claimTempId: claim.tempId,
+                excerpt,
+                chunkId: chunk.chunkId ?? chunk.id,
+                startOffset: null,
+                endOffset: null,
+              } satisfies ResolvedEvidence,
+              chunk,
+              method: "chunkFallback" as const,
+            },
+          ];
+        });
+    const valid = resolved.length ? resolved : fallback;
     // Assign a cross-turn claim once, to its first resolved span. Count each
     // excerpt against its own span. Never guess between unrelated ingestions.
     const row = bucket(valid[0]?.chunk ?? citations[0]?.chunk ?? single);
     row.proposedClaims++;
-    for (const e of citations) bucket(e.chunk ?? single).evidence[e.method]++;
+    const counted = fallback.length ? fallback : citations;
+    for (const e of counted) bucket(e.chunk ?? single).evidence[e.method]++;
     const key = claim.content.trim().replace(/\s+/g, " ");
     if (!key) {
       row.emptyClaims++;
@@ -284,11 +312,15 @@ export function groundedResult(
       entityRelationships: result.entityRelationships.filter((r) =>
         ids.has(r.sourceTempId),
       ),
-      mutations: result.mutations.filter((m) =>
-        m.action === "update"
-          ? !!m.replacementTempId && ids.has(m.replacementTempId)
-          : claims.length === result.claims.length && !m.replacementTempId,
-      ),
+      mutations: result.mutations.filter((m) => {
+        if (m.action !== "update") {
+          console.warn(
+            `[Consolidator] Dropping non-update mutation (${m.action}) targeting ${m.targetClaimId}.`,
+          );
+          return false;
+        }
+        return !!m.replacementTempId && ids.has(m.replacementTempId);
+      }),
     },
   };
 }

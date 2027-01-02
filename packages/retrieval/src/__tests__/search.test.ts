@@ -366,6 +366,18 @@ describe("outdated facts in chunks", () => {
     expect(results.map((r) => r.id)).toEqual([next]);
   });
 
+  test("deduplicates identical chunk texts keeping the highest-ranked copy and refilling the limit", async () => {
+    const ws = await seedWorkspace();
+    const best = await ws.addChunk("Repeated boilerplate", 0.95);
+    await ws.addChunk("  Repeated boilerplate  ", 0.9);
+    await ws.addChunk("Repeated boilerplate", 0.85);
+    const claim = await ws.addClaim("Repeated boilerplate", 0.8);
+    const next = await ws.addChunk("Distinct follow-up", 0.75);
+
+    const { results } = await ws.search({ limit: 3 });
+    expect(results.map((r) => r.id)).toEqual([best, claim, next]);
+  });
+
   test("reuses precomputed distances and still computes missing ones", async () => {
     const ws = await seedWorkspace();
     const fromVector = await ws.addClaim("alpha", 0.2);
@@ -486,4 +498,92 @@ test("bounded links honor source, state, direction and evidence", async () => {
     id: child,
     relation: "EVIDENCE",
   });
+});
+
+test("attaches multi-hop superseded UPDATES history under active claim without exposing retracted or pending", async () => {
+  const ws = await seedWorkspace();
+  const v1 = await ws.addClaim("budget 9500", 0.9, { status: "superseded" });
+  const v2 = await ws.addClaim("budget 8500", 0.92, { status: "superseded" });
+  const v3 = await ws.addClaim("zebra budget 12000", 0.95);
+  const retracted = await ws.addClaim("budget retracted", 0.99, {
+    status: "retracted",
+  });
+  const pending = await ws.addClaim("budget pending", 0.99, {
+    status: "pending_review",
+  });
+  await db.insert(schema.memoryRelationships).values([
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v3,
+      targetClaimId: v2,
+      relation: "UPDATES" as const,
+    },
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v2,
+      targetClaimId: v1,
+      relation: "UPDATES" as const,
+    },
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v3,
+      targetClaimId: retracted,
+      relation: "UPDATES" as const,
+    },
+    {
+      workspaceId: ws.workspaceId,
+      orgId,
+      sourceClaimId: v3,
+      targetClaimId: pending,
+      relation: "UPDATES" as const,
+    },
+  ]);
+
+  const { results } = await ws.search({
+    query: "zebra budget",
+    limit: 5,
+    relatedLimit: 5,
+  });
+  expect(results.map((r) => r.id)).toEqual([v3]);
+  const relIds = (results[0].related ?? []).map((r) => ({
+    id: r.id,
+    relation: r.relation,
+    status: r.status,
+    direction: r.direction,
+  }));
+  expect(relIds).toHaveLength(2);
+  expect(relIds).toContainEqual({
+    id: v2,
+    relation: "UPDATES",
+    status: "superseded",
+    direction: "outgoing",
+  });
+  expect(relIds).toContainEqual({
+    id: v1,
+    relation: "UPDATES",
+    status: "superseded",
+    direction: "outgoing",
+  });
+});
+
+test("prepends missing ancestor headings from headingPath without duplicating merged headings", async () => {
+  const { addChunk, search } = await seedWorkspace();
+  const c0 = await addChunk(
+    "# Project Apollo\n## Status\nLaunch on June 1.",
+    0.9,
+    {
+      headingPath: "# Project Apollo > ## Status",
+    },
+  );
+  const c1 = await addChunk("## Budget\n$50k remaining.", 0.85, {
+    headingPath: "# Project Apollo > ## Budget",
+  });
+  const { results } = await search({ query: "Project Apollo", limit: 5 });
+  const r0 = results.find((r) => r.id === c0);
+  const r1 = results.find((r) => r.id === c1);
+  expect(r0?.content).toBe("# Project Apollo\n## Status\nLaunch on June 1.");
+  expect(r1?.content).toBe("# Project Apollo\n\n## Budget\n$50k remaining.");
 });

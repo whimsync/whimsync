@@ -17,7 +17,7 @@ test("candidate instructions and the output contract agree on replacement conten
   expect(prompt).toContain("For a partial retraction use update");
   expect(prompt).toContain("genuine historical events");
   expect(prompt).toContain("If both can remain true, leave the prior active");
-  expect(prompt).toContain("retainedEvidence");
+  expect(prompt).not.toContain("retainedEvidence");
 });
 
 test.skipIf(process.env.RUN_ACTIVE_MEMORY_EVAL !== "1")(

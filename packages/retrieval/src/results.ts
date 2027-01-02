@@ -10,7 +10,7 @@ export interface SearchResult {
         | typeof schema.memoryRelationships.$inferSelect.relation
         | "EVIDENCE";
       direction: "incoming" | "outgoing";
-      status: "active" | "expired";
+      status: "active" | "expired" | "superseded";
       forgetAfter: Date | null;
     }
   >;
@@ -157,6 +157,18 @@ async function citedClaimStates(workspaceId: string, chunkIds: string[]) {
  * and those with only some are flagged. This covers cited chunks only. Another
  * chunk repeating the same fact is still returned.
  */
+function withMissingAncestors(
+  text: string,
+  headingPath: string | null,
+): string {
+  if (!headingPath?.includes(" > ")) return text;
+  const missing = headingPath
+    .split(" > ")
+    .slice(0, -1)
+    .filter((h) => !text.includes(h));
+  return missing.length ? `${missing.join(" > ")}\n\n${text}` : text;
+}
+
 export async function loadChunks(params: {
   workspaceId: string;
   ids: string[];
@@ -172,6 +184,7 @@ export async function loadChunks(params: {
         sourceId: c.sourceId,
         sourceTitle: schema.sources.title,
         content: c.rawText,
+        headingPath: c.headingPath,
         distance: distanceExpr(
           c.embedding,
           c.id,
@@ -189,13 +202,14 @@ export async function loadChunks(params: {
       ),
     citedClaimStates(params.workspaceId, params.ids),
   ]);
-  return rows.flatMap(({ distance, ...row }) => {
+  return rows.flatMap(({ distance, headingPath, content, ...row }) => {
     const state = states.get(row.id);
     if (state?.outdated && !state.current) return [];
     return [
       {
         type: "chunk" as const,
         ...row,
+        content: withMissingAncestors(content, headingPath),
         similarity: toSimilarity(
           params.knownDistances?.get(row.id) ?? distance,
         ),

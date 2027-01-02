@@ -6,7 +6,10 @@ import {
   SummaryJsonSchema,
 } from "@whimsync/core";
 import { buildExtractionUnits } from "../cognitive/contextPrep";
-import { buildCognitiveExtractionPrompt } from "../prompts/prompts";
+import {
+  buildCognitiveExtractionPrompt,
+  systemInstructionFor,
+} from "../prompts/prompts";
 import { getAiClient } from "../services/aiClient";
 import { structuredInference } from "../services/structuredInference";
 
@@ -195,6 +198,33 @@ test("Gemini thinkingConfig maps minimal to thinkingLevel and restricts thinking
     expect(prompt.indexOf("processing_time:\n")).toBeGreaterThan(
       prompt.indexOf("context:\n"),
     );
+
+    const sys = systemInstructionFor(
+      [{ index: 0, contentType: "conversation", summary: "" }],
+      true,
+    );
+    expect(sys).toContain(
+      "most recent occurrence strictly before the session date",
+    );
+    expect(sys).toContain('Only action="update" exists');
+    expect(sys).toContain(
+      "passage-support rules apply ONLY to NEW claims you extract from passages, not to prior candidates",
+    );
+    expect(sys).toContain(
+      "Keep the occasion/reason and concrete named details",
+    );
+    expect(sys).toContain("Ex2 (short snippet, unrelated candidates");
+    expect(sys).toContain("read-only background metadata");
+    expect(sys).not.toContain("chunkIndex 0");
+    expect(sys).not.toContain("retainedEvidence");
+
+    const schemaJson = JSON.stringify(CognitiveExtractionResultJsonSchema);
+    expect(schemaJson).toContain('"plan"');
+    expect(schemaJson).not.toContain('"retract"');
+    expect(schemaJson).not.toContain('"retainedEvidence"');
+    expect(schemaJson).not.toContain("Never use 0 as a placeholder");
+    expect(schemaJson).not.toContain("Episode Text");
+    expect(schemaJson).toContain("MUST be an existing candidate UUID");
 
     await expect(
       structuredInference({
