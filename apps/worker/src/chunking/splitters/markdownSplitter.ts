@@ -1,6 +1,7 @@
 import { chunk as codeChunk } from "code-chunk";
 import { detectPureCodeLanguage } from "../detectors/languageDetector";
 import { CHUNK_SIZE, type ChunkItem, type HeaderSplitSection } from "../types";
+import { resolveAstLanguage } from "./codeSplitter";
 import {
   maxOverlapFor,
   overlapStart,
@@ -167,6 +168,8 @@ interface FenceInfo {
   placeholder: string;
   lang: string;
   code: string;
+  /** Exact verbatim fenced text from the original markdown document. */
+  raw: string;
 }
 
 /** A chunk body before overlap and its heading are added. */
@@ -175,6 +178,8 @@ interface BodyChunk {
   headingPath: string | null;
   headings: string[];
   isCode: boolean;
+  /** True when an AST-contextualized code fence altered text from source. */
+  astWrapped?: boolean;
   /** First body of its section; it starts with the section's own heading. */
   opensSection: boolean;
   /** Prose block the body was cut from, and its `[start, end)` span in it. */
@@ -227,34 +232,47 @@ function splitSectionProse(
   return spans;
 }
 
-/** Runs a code fence through code-chunk AST, wrapping each chunk in a fence. */
+/**
+ * Returns code-chunk AST splits only when the fence exceeds `maxChunkSize` and
+ * its language is supported by `code-chunk`. Small fences and unsupported
+ * languages (e.g. `mermaid`, `css`, `bash`, `sql`, `yaml`) stay verbatim with
+ * exact offsets and zero spurious AST-failure warnings.
+ */
 async function fenceChunks(
   fence: FenceInfo,
   index: number,
   maxChunkSize: number,
-): Promise<string[]> {
+): Promise<Array<{ text: string; astWrapped: boolean }>> {
+  if (fence.raw.length <= maxChunkSize) {
+    return [{ text: fence.raw, astWrapped: false }];
+  }
+  const astLanguage = resolveAstLanguage(fence.lang);
+  if (!astLanguage) {
+    return [{ text: fence.raw, astWrapped: false }];
+  }
   const wrap = (code: string) => `\`\`\`${fence.lang}\n${code}\n\`\`\``;
   try {
-    const chunks = await codeChunk(`snippet.${fence.lang}`, fence.code, {
-      // biome-ignore lint/suspicious/noExplicitAny: code-chunk language union cast
-      language: fence.lang as any,
+    const chunks = await codeChunk(`snippet.${astLanguage}`, fence.code, {
+      language: astLanguage,
       maxChunkSize: Math.max(1, maxChunkSize - wrap("").length),
       contextMode: "full",
       siblingDetail: "signatures",
     });
     const wrapped = chunks.map(
-      (c: { contextualizedText?: string; text: string }) =>
-        wrap(c.contextualizedText || c.text),
+      (c: { contextualizedText?: string; text: string }) => ({
+        text: wrap(c.contextualizedText || c.text),
+        astWrapped: true,
+      }),
     );
     console.log(
-      `[MarkdownSplitter] Fence #${index + 1} (${fence.lang}): AST generated ${wrapped.length} chunk(s)`,
+      `[MarkdownSplitter] Fence #${index + 1} (${astLanguage}): AST generated ${wrapped.length} chunk(s)`,
     );
     return wrapped;
   } catch {
     console.warn(
-      `[MarkdownSplitter] Fence #${index + 1} (${fence.lang}) AST failed. Using raw fence.`,
+      `[MarkdownSplitter] Fence #${index + 1} (${astLanguage}) AST failed. Using raw fence.`,
     );
-    return [wrap(fence.code)];
+    return [{ text: fence.raw, astWrapped: false }];
   }
 }
 
@@ -340,16 +358,19 @@ export async function splitMarkdownContent(
 
   const processedText = markdownText.replace(
     fenceRegex,
-    (_match, rawLang, code) => {
+    (match, rawLang, code) => {
       const placeholder = `[[WHIMSYNC_CODE_BLOCK_${fences.length}]]`;
-      let lang = rawLang?.trim()?.toLowerCase();
+      let lang = rawLang?.trim()?.toLowerCase() ?? "";
       if (!lang) {
-        lang = detectPureCodeLanguage(code) || "javascript";
-        console.log(
-          `[MarkdownSplitter] Fence #${fences.length + 1} had no language tag; detected '${lang}' from code`,
-        );
+        const detected = detectPureCodeLanguage(code);
+        if (detected) {
+          lang = detected;
+          console.log(
+            `[MarkdownSplitter] Fence #${fences.length + 1} had no language tag; detected '${lang}' from code`,
+          );
+        }
       }
-      fences.push({ placeholder, lang, code: code.trim() });
+      fences.push({ placeholder, lang, code: code.trim(), raw: match });
       return placeholder;
     },
   );
@@ -390,18 +411,19 @@ export async function splitMarkdownContent(
     for (const part of section.content.split(PLACEHOLDER_PATTERN)) {
       const fenceIndex = fenceByPlaceholder.get(part);
       if (fenceIndex !== undefined) {
-        for (const code of await fenceChunks(
+        for (const piece of await fenceChunks(
           fences[fenceIndex],
           fenceIndex,
           available,
         )) {
           bodies.push({
             ...base,
-            text: code,
+            text: piece.text,
             isCode: true,
+            astWrapped: piece.astWrapped,
             opensSection: false,
             start: 0,
-            end: code.length,
+            end: piece.text.length,
             breakBefore: null,
           });
         }
@@ -453,7 +475,7 @@ export async function splitMarkdownContent(
   const orphansMerged = bodies.length - merged.length;
 
   // 5 & 6. Add overlap to mid-paragraph cuts, then the heading
-  const finalChunks = merged.map((body, i): ChunkItem => {
+  const draftChunks = merged.map((body, i) => {
     let text = body.text;
     const prev = merged[i - 1];
     if (
@@ -487,10 +509,108 @@ export async function splitMarkdownContent(
 
     return {
       text: `${prefix}${text}`,
+      rawBody: text,
       headingPath: body.headingPath,
+      headings: body.headings,
+      astWrapped: body.astWrapped === true,
+      hasOverlap:
+        body.breakBefore === "inline" &&
+        body.block !== undefined &&
+        prev?.block?.id === body.block.id,
       ...(prefix ? { headingPrefixLength: prefix.length } : {}),
     };
   });
+
+  // 7. Pack adjacent small chunks within `maxChunkSize` when they belong to the
+  // same section (e.g. intro prose + its code fence) or are sibling sections
+  // sharing the same parent prefix and heading level (e.g. short ### 2, ### 3,
+  // ### 4 subsections). Drops redundant heading prefixes and preserves exact
+  // source whitespace whenever both chunks are contiguous verbatim slices.
+  const headingLevel = (h?: string) => h?.match(/^(#{1,6})\s/)?.[1].length ?? 0;
+  interface PackMeta {
+    headingPath: string | null;
+    packParent: string | null;
+    packLevel: number;
+    astWrapped: boolean;
+  }
+  const makeMeta = (draft: (typeof draftChunks)[number]): PackMeta => ({
+    headingPath: draft.headingPath,
+    packParent:
+      draft.headings.length > 0
+        ? draft.headings.slice(0, -1).join(" > ")
+        : null,
+    packLevel:
+      draft.headings.length > 0
+        ? headingLevel(draft.headings[draft.headings.length - 1])
+        : 0,
+    astWrapped: draft.astWrapped,
+  });
+  const canPack = (a: PackMeta, b: (typeof draftChunks)[number]) => {
+    if (a.astWrapped || b.astWrapped || b.hasOverlap) return false;
+    if (a.headingPath !== null && a.headingPath === b.headingPath) return true;
+    if (a.packParent === null || b.headings.length === 0) return false;
+    const bParent = b.headings.slice(0, -1).join(" > ");
+    return (
+      a.packParent === bParent &&
+      a.packLevel === headingLevel(b.headings[b.headings.length - 1])
+    );
+  };
+  const mergedHeadingPath = (
+    a: PackMeta,
+    b: (typeof draftChunks)[number],
+  ): string | null => {
+    if (a.headingPath === b.headingPath) return a.headingPath;
+    return a.packParent && a.packParent.length > 0 ? a.packParent : null;
+  };
+
+  const finalChunks: ChunkItem[] = [];
+  const draftMeta = new WeakMap<ChunkItem, PackMeta>();
+  let cursor = 0;
+  let lastEnd = -1;
+  for (const draft of draftChunks) {
+    const start = draft.astWrapped
+      ? -1
+      : markdownText.indexOf(draft.rawBody, cursor);
+    const prev = finalChunks[finalChunks.length - 1];
+    const prevMeta = prev ? draftMeta.get(prev) : undefined;
+    const gap =
+      lastEnd >= 0 && start >= lastEnd
+        ? markdownText.slice(lastEnd, start)
+        : "";
+    const contiguous = lastEnd >= 0 && start >= lastEnd && /^\s*$/.test(gap);
+    if (
+      prev &&
+      prevMeta &&
+      contiguous &&
+      canPack(prevMeta, draft) &&
+      prev.text.length + gap.length + draft.rawBody.length <= maxChunkSize
+    ) {
+      prev.text = `${prev.text}${gap}${draft.rawBody}`;
+      prev.headingPath = mergedHeadingPath(prevMeta, draft);
+      draftMeta.set(prev, {
+        ...prevMeta,
+        headingPath: prev.headingPath,
+      });
+      cursor = start + draft.rawBody.length;
+      lastEnd = cursor;
+      continue;
+    }
+    const item: ChunkItem = {
+      text: draft.text,
+      headingPath: draft.headingPath,
+      ...(draft.headingPrefixLength
+        ? { headingPrefixLength: draft.headingPrefixLength }
+        : {}),
+    };
+    finalChunks.push(item);
+    draftMeta.set(item, makeMeta(draft));
+    if (start >= 0) {
+      cursor = start + draft.rawBody.length;
+      lastEnd = cursor;
+    } else {
+      lastEnd = -1;
+    }
+  }
 
   console.log(
     `[MarkdownSplitter] Assembled ${finalChunks.length} final chunk(s) across ${sections.length} header section(s)${orphansMerged > 0 ? ` (merged ${orphansMerged} orphaned fragment(s))` : ""}`,

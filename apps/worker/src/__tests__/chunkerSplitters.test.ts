@@ -411,9 +411,12 @@ describe("Conditional overlap", () => {
 
     const nextSection = chunks.find((c) => body(c).startsWith("## Next"));
     expect(body(nextSection as ChunkItem)).not.toContain("Long sentence");
-    const afterCode = chunks.find((c) => body(c).startsWith("After"));
-    expect(afterCode).toBeDefined();
-    expect(body(afterCode as ChunkItem)).not.toContain("```");
+    // Short prose + code in the same section pack cleanly without repeating text.
+    expect(body(nextSection as ChunkItem)).toContain("```python");
+    expect(body(nextSection as ChunkItem)).toContain("After sentence 0");
+    expect(
+      chunks.filter((c) => c.text.includes("After sentence 0")),
+    ).toHaveLength(1);
   });
 
   it("overlap comes from the previous body, not its heading prefix", async () => {
@@ -652,13 +655,17 @@ describe("Size limits and section boundaries", () => {
     expect(chunks.map((c) => c.text)).toEqual([first, second]);
   });
 
-  it("keeps sibling sections with the same heading in separate chunks", async () => {
+  it("packs short sibling sections with the same heading within maxChunkSize", async () => {
     const source =
       "# Doc\n\n## Notes\n\nFirst note.\n\n## Notes\n\nSecond note.";
-    const chunks = await splitMarkdownContent(source, 600);
-    const notes = chunks.filter((c) => c.headingPath === "# Doc > ## Notes");
-    expect(notes).toHaveLength(2);
-    expect(body(notes[0])).not.toContain("Second note.");
+    const chunks = calculateChunkOffsets(
+      source,
+      await splitMarkdownContent(source, 600),
+    );
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].headingPath).toBe("# Doc > ## Notes");
+    expect(chunks[0].text).toBe(source);
+    expect(chunks[0].offsetsApproximate).toBe(false);
   });
 
   it("merges ancestor headings into chunk 0 while skipping empty siblings and trailing headings", async () => {
@@ -694,31 +701,123 @@ describe("Size limits and section boundaries", () => {
     }
   });
 
-  it("merges # Project Apollo into chunk 0 while preserving headingPath for sibling ## Budget", async () => {
-    const source = [
+  it("packs compact # Project Apollo sections together and keeps headingPath when split", async () => {
+    const compact = [
       "# Project Apollo",
       "## Status",
       "Launch on June 1.",
       "## Budget",
       "$50k remaining.",
     ].join("\n");
-    const chunks = calculateChunkOffsets(
-      source,
-      await splitMarkdownContent(source, 600),
+    const compactChunks = calculateChunkOffsets(
+      compact,
+      await splitMarkdownContent(compact, 600),
     );
-    expect(chunks).toHaveLength(2);
-    expect(chunks[0].text).toBe(
-      "# Project Apollo\n## Status\nLaunch on June 1.",
+    expect(compactChunks).toHaveLength(1);
+    expect(compactChunks[0].text).toBe(compact);
+    expect(compactChunks[0].headingPath).toBe("# Project Apollo");
+    expect(compactChunks[0].offsetsApproximate).toBe(false);
+
+    const large = [
+      "# Project Apollo",
+      "## Status",
+      sentences(8, "Status"),
+      "## Budget",
+      sentences(8, "Budget"),
+    ].join("\n");
+    const largeChunks = calculateChunkOffsets(
+      large,
+      await splitMarkdownContent(large, 600),
     );
-    expect(chunks[0].headingPath).toBe("# Project Apollo > ## Status");
-    expect(chunks[1].text).toBe("## Budget\n$50k remaining.");
-    expect(chunks[1].headingPath).toBe("# Project Apollo > ## Budget");
-    for (const chunk of chunks) {
+    expect(largeChunks.length).toBeGreaterThanOrEqual(2);
+    expect(largeChunks[0].text).toContain("# Project Apollo");
+    expect(largeChunks[0].text).toContain("## Status");
+    const budget = largeChunks.find((c) => c.text.includes("## Budget"));
+    expect(budget?.headingPath).toBe("# Project Apollo > ## Budget");
+    for (const chunk of largeChunks) {
       expect(chunk.offsetsApproximate).toBe(false);
       expect(
-        source.slice(chunk.chunkStartOffset ?? -1, chunk.chunkEndOffset ?? -1),
+        large.slice(chunk.chunkStartOffset ?? -1, chunk.chunkEndOffset ?? -1),
       ).toBe(body(chunk));
     }
+  });
+
+  it("packs same-section intro prose with its code fence and packs short sibling ### sections", async () => {
+    const source = [
+      "### 2. Improving `autocomplete.js`",
+      "",
+      "To handle the \"TypeError: Cannot read property 'name' of undefined\" error, add null checks:",
+      "",
+      "```javascript",
+      "async function fetchAutocompleteResults(inputValue) {",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal JS snippet under test
+      "  const res = await fetch(`/geo?q=${inputValue}`);",
+      "  return (await res.json()).filter(Boolean);",
+      "}",
+      "```",
+      "",
+      "### 3. Responsive Layout",
+      "",
+      "Ensure media queries target mobile screens:",
+      "",
+      "```css",
+      "@media (max-width: 767px) { body { font-size: 14px; } }",
+      "```",
+      "",
+      "### 4. Alternatives",
+      "",
+      "Consider pagination or infinite scrolling for large result sets.",
+    ].join("\n");
+    const chunks = calculateChunkOffsets(
+      source,
+      await splitMarkdownContent(source, 1200),
+    );
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].text).toBe(source);
+    expect(chunks[0].text).not.toContain("# snippet.javascript");
+    expect(chunks[0].offsetsApproximate).toBe(false);
+    expect(chunks[0].text.split("### 2. Improving").length - 1).toBe(1);
+  });
+
+  it("skips AST parsing for unsupported fence languages like mermaid even when oversized (#161)", async () => {
+    const mermaid = `\`\`\`mermaid\nflowchart TD\n${Array.from(
+      { length: 40 },
+      (_, i) => `  N${i}["Step ${i}"] --> N${i + 1}["Step ${i + 1}"]`,
+    ).join("\n")}\n\`\`\``;
+    const source = `# Architecture\n\n${mermaid}`;
+    const warns: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warns.push(args.map(String).join(" "));
+    };
+    try {
+      const chunks = await splitMarkdownContent(source, 400);
+      expect(chunks.some((c) => c.text.includes("```mermaid"))).toBe(true);
+      expect(warns.some((w) => w.includes("AST failed"))).toBe(false);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it("uses code-chunk AST splitting when a supported code fence exceeds maxChunkSize", async () => {
+    const js = [
+      "export function alpha(x) {",
+      ...Array.from({ length: 12 }, (_, i) => `  const a${i} = x + ${i};`),
+      "  return a0;",
+      "}",
+      "",
+      "export function beta(y) {",
+      ...Array.from({ length: 12 }, (_, i) => `  const b${i} = y * ${i};`),
+      "  return b0;",
+      "}",
+    ].join("\n");
+    const chunks = await splitMarkdownContent(
+      `# Helpers\n\n\`\`\`javascript\n${js}\n\`\`\``,
+      350,
+    );
+    expect(
+      chunks.filter((c) => c.text.includes("```javascript")).length,
+    ).toBeGreaterThanOrEqual(2);
   });
 
   it("keeps headings when a document has no body text at all", async () => {

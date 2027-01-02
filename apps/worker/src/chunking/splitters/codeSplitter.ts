@@ -1,23 +1,53 @@
-import { chunk as codeChunk } from "code-chunk";
+import {
+  chunk as codeChunk,
+  detectLanguage as detectAstLanguage,
+  type Language,
+} from "code-chunk";
 import { CHUNK_SIZE, type ChunkItem } from "../types";
 import { splitPlainText } from "./plainTextSplitter";
 
+const AST_LANGUAGES = new Set<Language>([
+  "typescript",
+  "javascript",
+  "python",
+  "rust",
+  "go",
+  "java",
+]);
+
+const AST_ALIASES: Record<string, Language> = {
+  golang: "go",
+};
+
+/** Maps a fence tag or language name to a `code-chunk` AST language, or null. */
+export function resolveAstLanguage(language: string): Language | null {
+  const normalized = language.trim().toLowerCase();
+  if (!normalized) return null;
+  if (AST_LANGUAGES.has(normalized as Language)) return normalized as Language;
+  if (normalized in AST_ALIASES) return AST_ALIASES[normalized];
+  return detectAstLanguage(`snippet.${normalized}`);
+}
+
 /**
  * Splits pure code files using AST-aware code-chunk with contextualized signatures.
- * Automatically falls back to plain text splitting if AST parsing fails.
+ * Automatically falls back to plain text splitting if the language is unsupported
+ * by `code-chunk` or AST parsing fails.
  */
 export async function splitPureCode(
   codeText: string,
   language: string,
   maxChunkSize: number = CHUNK_SIZE,
 ): Promise<ChunkItem[]> {
+  const astLanguage = resolveAstLanguage(language);
+  if (!astLanguage) {
+    return splitPlainText(codeText, maxChunkSize, 0);
+  }
   console.log(
-    `[CodeSplitter] Splitting pure code (${codeText.length} chars) as language '${language}' using code-chunk AST (maxChunkSize=${maxChunkSize})`,
+    `[CodeSplitter] Splitting pure code (${codeText.length} chars) as language '${astLanguage}' using code-chunk AST (maxChunkSize=${maxChunkSize})`,
   );
   try {
-    const astChunks = await codeChunk(`snippet.${language}`, codeText, {
-      // biome-ignore lint/suspicious/noExplicitAny: code-chunk language union cast
-      language: language as any,
+    const astChunks = await codeChunk(`snippet.${astLanguage}`, codeText, {
+      language: astLanguage,
       maxChunkSize,
       contextMode: "full",
       siblingDetail: "signatures",
