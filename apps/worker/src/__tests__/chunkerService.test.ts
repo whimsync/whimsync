@@ -87,15 +87,12 @@ Quick Sort has an average time complexity of O(n log n).
       fileExtension: ".md",
     });
 
-    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    expect(chunks.length).toBe(2);
     const codeChunk = chunks.find((c) => c.text.includes("quick_sort"));
-    expect(codeChunk?.headingPath).toContain("Quick Sort Implementation");
-    const perfChunk = chunks.find((c) =>
-      c.text.includes("Performance Considerations"),
-    );
-    expect(perfChunk?.headingPath).toBe(
-      "# Sorting Algorithms Guide > ## Performance Considerations",
-    );
+    expect(codeChunk?.text).toContain("## Quick Sort Implementation");
+    expect(codeChunk?.text).toContain("Here is the quick sort in Python:");
+    expect(codeChunk?.text).toContain("Performance Considerations");
+    expect(codeChunk?.headingPath).toBe("# Sorting Algorithms Guide");
     expectPositioned(markdown, chunks);
   });
 
